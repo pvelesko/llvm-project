@@ -44,6 +44,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/LowerAtomic.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -289,6 +290,31 @@ static bool isBufferArgPtr(Value *V, function_ref<bool(Argument &)> IsBuffer) {
   });
 }
 
+// The address space of physical storage buffer pointers.
+static constexpr unsigned PhysicalAS = 14;
+
+// The byte offset G adds, wrapping as the address does, or null.
+static Value *gepByteOffset(const DataLayout &DL, GEPOperator *G, Type *IdxTy,
+                            Instruction *InsertPt) {
+  SmallMapVector<Value *, APInt, 4> VarOffs;
+  // Offsets wrap at the index width, which must be the argument's.
+  unsigned Width = IdxTy->getIntegerBitWidth();
+  APInt ConstOff(Width, 0);
+  if (DL.getIndexTypeSizeInBits(G->getType()) != Width ||
+      !G->collectOffset(DL, Width, VarOffs, ConstOff))
+    return nullptr;
+  IRBuilder<> B(InsertPt);
+  Value *Off = nullptr;
+  auto Add = [&](Value *X) { Off = Off ? B.CreateAdd(Off, X) : X; };
+  for (auto &[V, Scale] : VarOffs) {
+    Value *X = B.CreateSExtOrTrunc(V, IdxTy);
+    Add(Scale.isOne() ? X : B.CreateMul(X, ConstantInt::get(IdxTy, Scale)));
+  }
+  if (!Off || !ConstOff.isZero())
+    Add(ConstantInt::get(IdxTy, ConstOff));
+  return Off;
+}
+
 namespace {
 // Rewrites the accesses through one pointer argument as accesses to an
 // element of a storage buffer, viewed as an array of each access type.
@@ -317,27 +343,6 @@ public:
 
 private:
 
-  // The byte offset G adds, wrapping as the address does, or null.
-  Value *gepByteOffset(GEPOperator *G, Type *IdxTy, Instruction *InsertPt) {
-    SmallMapVector<Value *, APInt, 4> VarOffs;
-    // Offsets wrap at the index width, which must be the argument's.
-    unsigned Width = IdxTy->getIntegerBitWidth();
-    APInt ConstOff(Width, 0);
-    if (DL.getIndexTypeSizeInBits(G->getType()) != Width ||
-        !G->collectOffset(DL, Width, VarOffs, ConstOff))
-      return nullptr;
-    IRBuilder<> B(InsertPt);
-    Value *Off = nullptr;
-    auto Add = [&](Value *X) { Off = Off ? B.CreateAdd(Off, X) : X; };
-    for (auto &[V, Scale] : VarOffs) {
-      Value *X = B.CreateSExtOrTrunc(V, IdxTy);
-      Add(Scale.isOne() ? X : B.CreateMul(X, ConstantInt::get(IdxTy, Scale)));
-    }
-    if (!Off || !ConstOff.isZero())
-      Add(ConstantInt::get(IdxTy, ConstOff));
-    return Off;
-  }
-
   // Collects the pointers derived from Arg and their accesses and comparisons.
   bool collect(Value *V) {
     for (Use &U : V->uses()) {
@@ -358,7 +363,7 @@ private:
                     DL.getPointerTypeSizeInBits(V->getType());
         for (User *PU : I->users()) {
           auto *ITP = dyn_cast<IntToPtrInst>(PU);
-          if (!ITP || !Full)
+          if (!ITP || !Full || ITP->getAddressSpace() == PhysicalAS)
             IntUses.insert(I);
           else if (Derived.insert(ITP) && !collect(ITP))
             return false;
@@ -426,7 +431,7 @@ private:
     } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(I)) {
       Base = offsetOf(ASC->getPointerOperand(), IdxTy, Addr);
     } else if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
-      Value *Off = gepByteOffset(cast<GEPOperator>(G), IdxTy, G);
+      Value *Off = gepByteOffset(DL, cast<GEPOperator>(G), IdxTy, G);
       Value *PO =
           Off ? offsetOf(G->getPointerOperand(), IdxTy, Addr) : nullptr;
       if (PO)
@@ -551,7 +556,10 @@ public:
         return false;
       IRBuilder<> B(I);
       Value *R = B.CreateZExtOrTrunc(A, I->getType());
-      I->replaceUsesWithIf(R, [](Use &U) { return !isa<IntToPtrInst>(U.getUser()); });
+      I->replaceUsesWithIf(R, [](Use &U) {
+        auto *ITP = dyn_cast<IntToPtrInst>(U.getUser());
+        return !ITP || ITP->getAddressSpace() == PhysicalAS;
+      });
     }
     return true;
   }
@@ -655,6 +663,197 @@ public:
   // The derived pointers, which only each other use once every argument ran;
   // an instruction mixing arguments is derived from each of them.
   ArrayRef<Instruction *> derived() { return Derived.getArrayRef(); }
+};
+} // namespace
+
+namespace {
+// Rewrites a kernel that loads pointers to buffer memory from memory: every
+// such pointer becomes its 64-bit address, and every access through one an
+// access through a physical storage buffer pointer made from the address.
+class PhysicalPointerLowering {
+  Function &F;
+  const DataLayout &DL;
+  Type *I64;
+  // A handle: an address may be an instruction run() replaces.
+  DenseMap<Value *, WeakTrackingVH> Addr;
+
+  static bool isBufferPtr(const Value *V) {
+    return V->getType()->isPointerTy() &&
+           is_contained({1u, 4u}, V->getType()->getPointerAddressSpace());
+  }
+
+  // The address pointer V holds, or null.
+  Value *addressOf(Value *V) {
+    if (isa<ConstantPointerNull>(V))
+      return ConstantInt::get(I64, 0);
+    if (isa<PoisonValue, UndefValue>(V))
+      return PoisonValue::get(I64);
+    if (auto It = Addr.find(V); It != Addr.end())
+      return It->second;
+    if (isa<Argument>(V)) {
+      BasicBlock &Entry = F.getEntryBlock();
+      Value *A = IRBuilder<>(&Entry, Entry.getFirstInsertionPt())
+                     .CreatePtrToInt(V, I64);
+      Addr[V] = A;
+      return A;
+    }
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I)
+      return nullptr;
+    IRBuilder<> B(I);
+    if (auto *Phi = dyn_cast<PHINode>(I)) {
+      auto *NP = B.CreatePHI(I64, Phi->getNumIncomingValues());
+      Addr[V] = NP;
+      for (auto [In, BB] : zip(Phi->incoming_values(), Phi->blocks())) {
+        Value *A = addressOf(In);
+        if (!A) {
+          Addr[V] = nullptr;
+          return nullptr;
+        }
+        NP->addIncoming(A, BB);
+      }
+      return NP;
+    }
+    // A value of unreachable code may use itself.
+    Addr[V] = nullptr;
+    Value *A = nullptr;
+    if (auto *Sel = dyn_cast<SelectInst>(I)) {
+      Value *T = addressOf(Sel->getTrueValue());
+      Value *E = T ? addressOf(Sel->getFalseValue()) : nullptr;
+      if (E)
+        A = B.CreateSelect(Sel->getCondition(), T, E);
+    } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(I)) {
+      if (isBufferPtr(ASC->getPointerOperand()))
+        A = addressOf(ASC->getPointerOperand());
+    } else if (auto *ITP = dyn_cast<IntToPtrInst>(I)) {
+      A = B.CreateZExtOrTrunc(ITP->getOperand(0), I64);
+    } else if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
+      Value *Base = addressOf(G->getPointerOperand());
+      Value *Off = Base ? gepByteOffset(DL, cast<GEPOperator>(G), I64, G)
+                        : nullptr;
+      if (Off)
+        A = B.CreateAdd(Base, Off);
+    } else if (auto *L = dyn_cast<LoadInst>(I)) {
+      auto *NL = B.CreateAlignedLoad(I64, L->getPointerOperand(), L->getAlign(),
+                                     L->isVolatile());
+      NL->setAtomic(L->getOrdering(), L->getSyncScopeID());
+      A = NL;
+    }
+    Addr[V] = A;
+    return A;
+  }
+
+  // Replaces a floating-point RMW with a compare-exchange loop on its bits:
+  // not every device has the float atomics, and the runtime lowers them for
+  // storage buffer bindings only.
+  void expandFloatRMW(AtomicRMWInst *RMW) {
+    LLVMContext &C = F.getContext();
+    Type *FT = RMW->getType();
+    Type *IT = IntegerType::get(C, FT->getPrimitiveSizeInBits());
+    Value *Ptr = RMW->getPointerOperand();
+    BasicBlock *BB = RMW->getParent();
+    BasicBlock *Exit = BB->splitBasicBlock(RMW->getIterator());
+    BasicBlock *Loop = BasicBlock::Create(C, "", &F, Exit);
+    BB->getTerminator()->eraseFromParent();
+    IRBuilder<> B(BB);
+    Value *Init = B.CreateAlignedLoad(IT, Ptr, RMW->getAlign());
+    B.CreateBr(Loop);
+    B.SetInsertPoint(Loop);
+    PHINode *Old = B.CreatePHI(IT, 2);
+    Old->addIncoming(Init, BB);
+    Value *OldF = B.CreateBitCast(Old, FT);
+    Value *New = B.CreateBitCast(
+        buildAtomicRMWValue(RMW->getOperation(), B, OldF, RMW->getValOperand()),
+        IT);
+    Value *Pair = B.CreateAtomicCmpXchg(
+        Ptr, Old, New, RMW->getAlign(), RMW->getOrdering(),
+        AtomicCmpXchgInst::getStrongestFailureOrdering(RMW->getOrdering()),
+        RMW->getSyncScopeID());
+    Old->addIncoming(B.CreateExtractValue(Pair, 0), Loop);
+    B.CreateCondBr(B.CreateExtractValue(Pair, 1), Exit, Loop);
+    RMW->replaceAllUsesWith(OldF);
+    RMW->eraseFromParent();
+  }
+
+public:
+  PhysicalPointerLowering(Function &F)
+      : F(F), DL(F.getDataLayout()), I64(Type::getInt64Ty(F.getContext())) {}
+
+  static bool needed(Function &F) {
+    return any_of(instructions(F), [](Instruction &I) {
+      return isa<LoadInst>(I) && isBufferPtr(&I);
+    });
+  }
+
+  // Returns the instruction it cannot lower, or null.
+  Instruction *run() {
+    SmallVector<AtomicRMWInst *, 4> FloatRMWs;
+    for (Instruction &I : instructions(F))
+      if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+          RMW && RMW->isFloatingPointOperation() &&
+          isBufferPtr(RMW->getPointerOperand()))
+        FloatRMWs.push_back(RMW);
+    for (AtomicRMWInst *RMW : FloatRMWs)
+      expandFloatRMW(RMW);
+    SmallVector<Instruction *, 32> Ptrs;
+    for (Instruction &I : instructions(F))
+      if (isBufferPtr(&I))
+        Ptrs.push_back(&I);
+    for (Instruction *I : Ptrs)
+      if (!addressOf(I))
+        return I;
+    Type *PhysTy = PointerType::get(F.getContext(), PhysicalAS);
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+      if (isBufferPtr(&I))
+        continue;
+      IRBuilder<> B(&I);
+      if (auto *St = dyn_cast<StoreInst>(&I);
+          St && isBufferPtr(St->getValueOperand())) {
+        Value *A = addressOf(St->getValueOperand());
+        if (!A)
+          return &I;
+        St->setOperand(0, A);
+      }
+      if (unsigned Idx = pointerOperandIndex(&I);
+          Idx != ~0u && isBufferPtr(I.getOperand(Idx))) {
+        Type *T = accessType(&I);
+        Value *A = addressOf(I.getOperand(Idx));
+        if (!A || !isPlainDataTy(T) || !isPowerOf2_64(DL.getTypeAllocSize(T)))
+          return &I;
+        I.setOperand(Idx, B.CreateIntToPtr(A, PhysTy));
+        // Other invocations write this memory between barriers, and a
+        // physical pointer cannot be decorated Coherent.
+        if (auto *L = dyn_cast<LoadInst>(&I))
+          L->setVolatile(true);
+        else if (auto *St = dyn_cast<StoreInst>(&I))
+          St->setVolatile(true);
+      } else if (auto *Cmp = dyn_cast<ICmpInst>(&I);
+                 Cmp && any_of(Cmp->operands(), isBufferPtr)) {
+        Value *L = addressOf(Cmp->getOperand(0));
+        Value *R = L ? addressOf(Cmp->getOperand(1)) : nullptr;
+        if (!R)
+          return &I;
+        Cmp->replaceAllUsesWith(B.CreateICmp(Cmp->getPredicate(), L, R));
+        Cmp->eraseFromParent();
+      } else if (isa<PtrToIntInst, PtrToAddrInst>(I) &&
+                 isBufferPtr(I.getOperand(0)) && !isa<Argument>(I.getOperand(0))) {
+        Value *A = addressOf(I.getOperand(0));
+        if (!A)
+          return &I;
+        I.replaceAllUsesWith(B.CreateZExtOrTrunc(A, I.getType()));
+        I.eraseFromParent();
+      }
+    }
+    for (Instruction *I : Ptrs)
+      for (User *U : I->users())
+        if (!isBufferPtr(U))
+          return cast<Instruction>(U);
+    for (Instruction *I : Ptrs)
+      I->replaceAllUsesWith(PoisonValue::get(I->getType()));
+    for (Instruction *I : Ptrs)
+      I->eraseFromParent();
+    return nullptr;
+  }
 };
 } // namespace
 
@@ -826,6 +1025,16 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
            A.getType()->getPointerAddressSpace() == /*CrossWorkgroup=*/1;
   };
   scalarizeUnalignedVectorAccesses(*NewF);
+  if (PhysicalPointerLowering::needed(*NewF)) {
+    // The runtime passes no address for the buffer of large private arrays.
+    if (any_of(F.args(), [](Argument &A) {
+          return A.getName().starts_with("__chip_localmem");
+        }))
+      return Fail("pointers loaded from memory with large private arrays");
+    if (Instruction *I = PhysicalPointerLowering(*NewF).run())
+      return Fail(Twine("unsupported use of a pointer loaded from memory by ") +
+                  I->getOpcodeName());
+  }
   storePointersAsAddresses(*NewF, IsBuffer);
   SmallVector<std::unique_ptr<BufferArgRewriter>, 8> Rewriters(F.arg_size());
   SmallVector<bool, 8> NeedAddr(F.arg_size()), Collected(F.arg_size());
