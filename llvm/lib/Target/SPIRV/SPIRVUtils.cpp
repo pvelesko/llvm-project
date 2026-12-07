@@ -407,6 +407,8 @@ addressSpaceToStorageClass(unsigned AddrSpace, const SPIRVSubtarget &STI) {
     return SPIRV::StorageClass::Uniform;
   case 13:
     return SPIRV::StorageClass::PushConstant;
+  case 14:
+    return SPIRV::StorageClass::PhysicalStorageBufferEXT;
   default:
     report_fatal_error("Unknown address space");
   }

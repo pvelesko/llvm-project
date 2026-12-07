@@ -1969,10 +1969,11 @@ bool SPIRVInstructionSelector::selectBitcast(Register ResVReg,
   return selectUnOp(ResVReg, ResType, I, SPIRV::OpBitcast);
 }
 
+// Physical: the access is through a physical storage buffer pointer.
 static void addMemoryOperands(MachineMemOperand *MemOp,
                               MachineInstrBuilder &MIB,
                               MachineIRBuilder &MIRBuilder,
-                              SPIRVGlobalRegistry &GR) {
+                              SPIRVGlobalRegistry &GR, bool Physical = false) {
   const SPIRVSubtarget *ST =
       static_cast<const SPIRVSubtarget *>(&MIRBuilder.getMF().getSubtarget());
   uint32_t SpvMemOp = static_cast<uint32_t>(SPIRV::MemoryOperand::None);
@@ -1981,7 +1982,7 @@ static void addMemoryOperands(MachineMemOperand *MemOp,
   if (MemOp->isNonTemporal())
     SpvMemOp |= static_cast<uint32_t>(SPIRV::MemoryOperand::Nontemporal);
   // Aligned memory operand requires the Kernel capability.
-  if (!ST->isShader() && MemOp->getAlign().value())
+  if ((!ST->isShader() || Physical) && MemOp->getAlign().value())
     SpvMemOp |= static_cast<uint32_t>(SPIRV::MemoryOperand::Aligned);
 
   [[maybe_unused]] MachineInstr *AliasList = nullptr;
@@ -2012,15 +2013,22 @@ static void addMemoryOperands(MachineMemOperand *MemOp,
   }
 }
 
-static void addMemoryOperands(uint64_t Flags, MachineInstrBuilder &MIB) {
+// Alignment, if nonzero, is that of an access through a physical storage
+// buffer pointer, which must be Aligned.
+static void addMemoryOperands(uint64_t Flags, MachineInstrBuilder &MIB,
+                              uint64_t Alignment = 0) {
   uint32_t SpvMemOp = static_cast<uint32_t>(SPIRV::MemoryOperand::None);
   if (Flags & MachineMemOperand::Flags::MOVolatile)
     SpvMemOp |= static_cast<uint32_t>(SPIRV::MemoryOperand::Volatile);
   if (Flags & MachineMemOperand::Flags::MONonTemporal)
     SpvMemOp |= static_cast<uint32_t>(SPIRV::MemoryOperand::Nontemporal);
+  if (Alignment)
+    SpvMemOp |= static_cast<uint32_t>(SPIRV::MemoryOperand::Aligned);
 
   if (SpvMemOp != static_cast<uint32_t>(SPIRV::MemoryOperand::None))
     MIB.addImm(SpvMemOp);
+  if (Alignment)
+    MIB.addImm(Alignment);
 }
 
 bool SPIRVInstructionSelector::selectLoad(Register ResVReg,
@@ -2063,13 +2071,16 @@ bool SPIRVInstructionSelector::selectLoad(Register ResVReg,
                  .addDef(ResVReg)
                  .addUse(GR.getSPIRVTypeID(ResType))
                  .addUse(Ptr);
+  bool Physical = GR.getPointerStorageClass(Ptr) ==
+                  SPIRV::StorageClass::PhysicalStorageBufferEXT;
   if (!I.getNumMemOperands()) {
     assert(I.getOpcode() == TargetOpcode::G_INTRINSIC_W_SIDE_EFFECTS ||
            I.getOpcode() ==
                TargetOpcode::G_INTRINSIC_CONVERGENT_W_SIDE_EFFECTS);
-    addMemoryOperands(I.getOperand(2 + OpOffset).getImm(), MIB);
+    addMemoryOperands(I.getOperand(2 + OpOffset).getImm(), MIB,
+                      Physical ? I.getOperand(3 + OpOffset).getImm() : 0);
   } else {
-    addMemoryOperands(*I.memoperands_begin(), MIB, MIRBuilder, GR);
+    addMemoryOperands(*I.memoperands_begin(), MIB, MIRBuilder, GR, Physical);
   }
   MIB.constrainAllUses(TII, TRI, RBI);
   return true;
@@ -2298,13 +2309,16 @@ bool SPIRVInstructionSelector::selectStore(MachineInstr &I) const {
 
   MachineIRBuilder MIRBuilder(I);
   auto MIB = MIRBuilder.buildInstr(SPIRV::OpStore).addUse(Ptr).addUse(StoreVal);
+  bool Physical = GR.getPointerStorageClass(Ptr) ==
+                  SPIRV::StorageClass::PhysicalStorageBufferEXT;
   if (!I.getNumMemOperands()) {
     assert(I.getOpcode() == TargetOpcode::G_INTRINSIC_W_SIDE_EFFECTS ||
            I.getOpcode() ==
                TargetOpcode::G_INTRINSIC_CONVERGENT_W_SIDE_EFFECTS);
-    addMemoryOperands(I.getOperand(2 + OpOffset).getImm(), MIB);
+    addMemoryOperands(I.getOperand(2 + OpOffset).getImm(), MIB,
+                      Physical ? I.getOperand(3 + OpOffset).getImm() : 0);
   } else {
-    addMemoryOperands(*I.memoperands_begin(), MIB, MIRBuilder, GR);
+    addMemoryOperands(*I.memoperands_begin(), MIB, MIRBuilder, GR, Physical);
   }
   MIB.constrainAllUses(TII, TRI, RBI);
   return true;

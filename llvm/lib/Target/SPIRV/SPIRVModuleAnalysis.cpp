@@ -1078,6 +1078,7 @@ void RequirementHandler::initAvailableCapabilitiesForVulkan(
   if (ST.isAtLeastSPIRVVer(VersionTuple(1, 5))) {
     addAvailableCaps(
         {Capability::Int64Atomics, Capability::ShaderNonUniformEXT,
+         Capability::PhysicalStorageBufferAddressesEXT,
          Capability::RuntimeDescriptorArrayEXT,
          Capability::InputAttachmentArrayDynamicIndexingEXT,
          Capability::UniformTexelBufferArrayDynamicIndexingEXT,
@@ -1744,6 +1745,10 @@ void addInstrRequirements(const MachineInstr &MI,
     auto SC = MI.getOperand(1).getImm();
     Reqs.getAndAddRequirements(SPIRV::OperandCategory::StorageClassOperand, SC,
                                ST);
+    if (SC == SPIRV::StorageClass::PhysicalStorageBufferEXT) {
+      MAI.Addr = SPIRV::AddressingModel::PhysicalStorageBuffer64EXT;
+      Reqs.addCapability(SPIRV::Capability::PhysicalStorageBufferAddressesEXT);
+    }
     assert(MI.getOperand(2).isReg());
     const MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
     SPIRVTypeInst TypeDef = MRI.getVRegDef(MI.getOperand(2).getReg());
