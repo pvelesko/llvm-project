@@ -2078,6 +2078,16 @@ SPIRVEmitIntrinsicsImpl::visitGetElementPtrInst(GetElementPtrInst &I) {
     return NewI;
   }
 
+  // A zero byte offset is the pointer itself; its byte type says nothing
+  // about the pointee, and an access chain without indices cannot change it.
+  if (TM.getSubtargetImpl()->isLogicalSPIRV() && I.getNumIndices() == 1 &&
+      I.hasAllZeroIndices() && !I.getType()->isVectorTy() &&
+      getByteAddressingMultiplier(I.getSourceElementType())) {
+    replaceAllUsesWith(&I, I.getPointerOperand());
+    I.eraseFromParent();
+    return nullptr;
+  }
+
   if (TM.getSubtargetImpl()->isLogicalSPIRV() && !isFirstIndexZero(&I)) {
     // Logical SPIR-V cannot use the OpPtrAccessChain instruction. If the first
     // index of the GEP is not 0, then we need to try to adjust it.
