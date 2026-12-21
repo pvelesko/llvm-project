@@ -180,11 +180,38 @@ static uint64_t countLeaves(Type *T) {
   return 1;
 }
 
-// Copies the plain-data leaves of a T at Src to Dst.
+// T with its packed structs unpacked where that keeps every offset, so that
+// it is aligned as its members require.
+static Type *unpackedTy(const DataLayout &DL, Type *T) {
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    return ArrayType::get(unpackedTy(DL, AT->getElementType()),
+                          AT->getNumElements());
+  auto *ST = dyn_cast<StructType>(T);
+  if (!ST)
+    return T;
+  SmallVector<Type *, 8> Elts;
+  bool Changed = ST->isPacked();
+  for (Type *E : ST->elements()) {
+    Elts.push_back(unpackedTy(DL, E));
+    Changed |= Elts.back() != E;
+  }
+  // The runtime finds some structs by name.
+  if (!Changed)
+    return T;
+  auto *UT = StructType::get(T->getContext(), Elts);
+  const StructLayout *SL = DL.getStructLayout(ST), *UL = DL.getStructLayout(UT);
+  if (SL->getSizeInBytes() != UL->getSizeInBytes() ||
+      SL->getMemberOffsets() != UL->getMemberOffsets())
+    return T;
+  return UT;
+}
+
+// Copies the plain-data leaves of a T from Src, laid out as a SrcTy, to Dst.
 static void copyLeaves(IRBuilder<> &B, Type *T, Value *Src, Value *Dst,
-                       SmallVectorImpl<Value *> &Idx, Type *RootTy) {
+                       SmallVectorImpl<Value *> &Idx, Type *RootTy,
+                       Type *SrcTy) {
   if (isPlainDataTy(T)) {
-    Value *V = B.CreateLoad(T, B.CreateInBoundsGEP(RootTy, Src, Idx));
+    Value *V = B.CreateLoad(T, B.CreateInBoundsGEP(SrcTy, Src, Idx));
     B.CreateStore(V, B.CreateInBoundsGEP(RootTy, Dst, Idx));
     return;
   }
@@ -198,7 +225,7 @@ static void copyLeaves(IRBuilder<> &B, Type *T, Value *Src, Value *Dst,
         B.getInt32(T->getArrayNumElements()), Next->getIterator());
     IRBuilder<> LB(Body);
     Idx.push_back(I);
-    copyLeaves(LB, T->getArrayElementType(), Src, Dst, Idx, RootTy);
+    copyLeaves(LB, T->getArrayElementType(), Src, Dst, Idx, RootTy, SrcTy);
     Idx.pop_back();
     B.SetInsertPoint(Next);
     return;
@@ -209,7 +236,7 @@ static void copyLeaves(IRBuilder<> &B, Type *T, Value *Src, Value *Dst,
     Idx.push_back(B.getInt32(I));
     copyLeaves(B, isa<ArrayType>(T) ? T->getArrayElementType()
                                     : T->getStructElementType(I),
-               Src, Dst, Idx, RootTy);
+               Src, Dst, Idx, RootTy, SrcTy);
     Idx.pop_back();
   }
 }
@@ -1056,7 +1083,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
       FieldTys.push_back(A.getType()->isIntegerTy(1) ? Type::getInt8Ty(C)
                                                      : A.getType());
     else if (A.hasByValAttr() && isPlainAggregate(A.getParamByValType()))
-      FieldTys.push_back(A.getParamByValType());
+      FieldTys.push_back(unpackedTy(DL, A.getParamByValType()));
     else
       return Fail("unsupported argument " + Twine(A.getArgNo()));
   }
@@ -1163,7 +1190,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
       if (auto *FieldI = dyn_cast<Instruction>(Field))
         B.SetInsertPoint(FieldI->getNextNode());
       SmallVector<Value *, 4> Idx{B.getInt32(0)};
-      copyLeaves(B, T, Field, Copy, Idx, T);
+      copyLeaves(B, T, Field, Copy, Idx, T, FieldTys[A.getArgNo()]);
       A.replaceAllUsesWith(Copy);
       continue;
     }
