@@ -667,8 +667,9 @@ public:
     if (Accesses.empty()) {
       Value *H = HandleFor(Type::getInt32Ty(C));
       // Without a use the binding is dropped, and the runtime would take the
-      // two-word field of an argument used only for its address for a struct.
-      if (ArgAddr) {
+      // two-word field of an argument used only for its address or a null
+      // compare for a struct.
+      if (ArgAddr || !Compares.empty()) {
         Value *P = B.CreateIntrinsic(PtrTy, Intrinsic::spv_resource_getpointer,
                                      {H, B.getInt64(0)});
         B.CreateLoad(B.getInt32Ty(), P)->setVolatile(true);
