@@ -45,6 +45,7 @@
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/LowerAtomic.h"
+#include <functional>
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -360,6 +361,9 @@ class BufferArgRewriter {
   // The runtime's i64 byte offset of Arg and, if it passes one, address.
   Instruction *ArgBase = nullptr;
   Instruction *ArgAddr = nullptr;
+  // The address of a pointer derived from another argument.
+  std::function<Value *(Value *)> Foreign;
+  bool InForeign = false;
 
 public:
   /// The last user collect() looked at: the one it rejected after a failure.
@@ -432,8 +436,14 @@ private:
     if (auto It = Offset.find(V); It != Offset.end())
       return It->second;
     auto *I = dyn_cast<Instruction>(V);
-    if (!I || !Derived.contains(I))
-      return nullptr;
+    if (!I || !Derived.contains(I)) {
+      if (!Addr || !Foreign || InForeign)
+        return nullptr;
+      InForeign = true;
+      Value *A = Foreign(V);
+      InForeign = false;
+      return A;
+    }
     Value *Base = nullptr;
     if (auto *Phi = dyn_cast<PHINode>(I)) {
       auto *NP = PHINode::Create(IdxTy, Phi->getNumIncomingValues(), "",
@@ -540,10 +550,12 @@ public:
 
   bool collect() { return collect(&Arg); }
 
-  // Whether V is Arg, null, or derived from Arg.
+  // Whether V is Arg, null, or derived from Arg alone.
   bool isLocal(Value *V) {
     auto *I = dyn_cast<Instruction>(V);
-    return V == &Arg || isa<Constant>(V) || (I && Derived.contains(I));
+    return V == &Arg || isa<Constant>(V) ||
+           (I && Derived.contains(I) &&
+            isBufferArgPtr(V, [&](Argument &A) { return &A == &Arg; }));
   }
 
   // Whether the kernel needs the address of Arg: an integer use of a derived
@@ -560,9 +572,11 @@ public:
            });
   }
 
-  void setFields(Instruction *Base, Instruction *Addr) {
+  void setFields(Instruction *Base, Instruction *Addr,
+                 std::function<Value *(Value *)> ForeignAddr) {
     ArgBase = Base;
     ArgAddr = Addr;
+    Foreign = std::move(ForeignAddr);
   }
 
   // The address of V, or null if V is not derived from Arg.
@@ -1154,7 +1168,13 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     if (!Collected[A.getArgNo()])
       return FailUse(*R, A);
     R->setFields(cast<Instruction>(Fields[A.getArgNo()]),
-                 AddrFields[A.getArgNo()]);
+                 AddrFields[A.getArgNo()], [&, R](Value *V) -> Value * {
+                   for (auto &Q : Rewriters)
+                     if (Q && Q.get() != R)
+                       if (Value *Addr = Q->addressOf(V))
+                         return Addr;
+                   return nullptr;
+                 });
   }
   for (auto &R : Rewriters)
     for (ICmpInst *Cmp : to_vector(R ? R->compares() : ArrayRef<ICmpInst *>())) {
