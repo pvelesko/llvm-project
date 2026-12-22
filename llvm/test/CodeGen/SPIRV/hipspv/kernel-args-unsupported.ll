@@ -2,7 +2,6 @@
 ; RUN: not opt -mtriple=spirv64-unknown-chipstar-shadervulkan -passes=hipspv-lower-to-hlsl-shape,verify -S %s 2>&1 | FileCheck %s
 
 ; CHECK-DAG: error: {{.*}} in function local_arg {{.*}}: unsupported argument 0
-; CHECK-DAG: error: {{.*}} in function load_ptr_localmem {{.*}}: pointers loaded from memory with large private arrays
 ; CHECK-DAG: error: {{.*}} in function load_ptr_global {{.*}}: unsupported use of a pointer loaded from memory by store
 ; CHECK-DAG: error: {{.*}} in function bool_vec {{.*}}: unsupported argument 0
 ; CHECK-DAG: error: {{.*}} in function bool_buf {{.*}}: unsupported use of pointer argument 0
@@ -55,12 +54,6 @@ define spir_kernel void @early_kernel(i32 %x) {
 
 define spir_kernel void @self_store(ptr addrspace(1) %p) {
   store ptr addrspace(1) %p, ptr addrspace(1) %p, align 8
-  ret void
-}
-
-define spir_kernel void @load_ptr_localmem(ptr addrspace(1) %pp, ptr addrspace(1) %__chip_localmem_8) {
-  %p = load ptr addrspace(1), ptr addrspace(1) %pp, align 8
-  store i32 1, ptr addrspace(1) %p, align 4
   ret void
 }
 

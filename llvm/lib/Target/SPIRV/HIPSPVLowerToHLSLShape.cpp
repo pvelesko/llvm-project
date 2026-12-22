@@ -1084,11 +1084,6 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
   };
   scalarizeUnalignedAccesses(*NewF);
   if (PhysicalPointerLowering::needed(*NewF)) {
-    // The runtime passes no address for the buffer of large private arrays.
-    if (any_of(F.args(), [](Argument &A) {
-          return A.getName().starts_with("__chip_localmem");
-        }))
-      return Fail("pointers loaded from memory with large private arrays");
     if (Instruction *I = PhysicalPointerLowering(*NewF).run())
       return Fail(Twine("unsupported use of a pointer loaded from memory by ") +
                   I->getOpcodeName());
