@@ -267,35 +267,51 @@ static Type *accessType(const Instruction *I) {
   return getLoadStoreType(I);
 }
 
-// Splits each simple vector load or store of global memory that is not aligned
-// to its whole size, such as a <3 x i32> in a 12-byte struct, into one access
-// per lane: a buffer view is indexed in units of its element type.
-static void scalarizeUnalignedVectorAccesses(Function &F) {
+// Splits each simple load or store of global memory that is not aligned to its
+// whole size, such as a <3 x i32> in a 12-byte struct or an i32 at a byte
+// offset, into one access per lane or byte: a buffer view is indexed in units
+// of its element type.
+static void scalarizeUnalignedAccesses(Function &F) {
   const DataLayout &DL = F.getDataLayout();
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     auto *L = dyn_cast<LoadInst>(&I);
     auto *S = dyn_cast<StoreInst>(&I);
     if (!(L && L->isSimple()) && !(S && S->isSimple()))
       continue;
-    auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(&I));
+    Type *Ty = getLoadStoreType(&I);
+    auto *VT = dyn_cast<FixedVectorType>(Ty);
+    auto *IT = dyn_cast<IntegerType>(Ty);
     Value *Ptr = getLoadStorePointerOperand(&I);
-    if (!VT || Ptr->getType()->getPointerAddressSpace() != 1 ||
-        getLoadStoreAlignment(&I) >= DL.getTypeAllocSize(VT))
+    if ((!VT && !(IT && IT->getBitWidth() % 8 == 0)) ||
+        Ptr->getType()->getPointerAddressSpace() != 1 ||
+        getLoadStoreAlignment(&I) >= DL.getTypeAllocSize(Ty))
       continue;
-    Type *EltTy = VT->getElementType();
+    Type *EltTy = VT ? VT->getElementType() : Type::getInt8Ty(F.getContext());
     uint64_t EltSize = DL.getTypeAllocSize(EltTy);
     if (DL.getTypeSizeInBits(EltTy) != EltSize * 8)
       continue;
+    unsigned N = VT ? VT->getNumElements() : IT->getBitWidth() / 8;
     IRBuilder<> B(&I);
-    Value *V = L ? PoisonValue::get(VT) : nullptr;
-    for (unsigned K = 0; K < VT->getNumElements(); ++K) {
+    Value *V = nullptr;
+    if (L)
+      V = VT ? static_cast<Value *>(PoisonValue::get(VT))
+             : ConstantInt::get(IT, 0);
+    for (unsigned K = 0; K < N; ++K) {
       Value *P = B.CreateConstInBoundsGEP1_64(EltTy, Ptr, K);
       Align A = commonAlignment(getLoadStoreAlignment(&I), K * EltSize);
-      if (L)
+      if (L && VT) {
         V = B.CreateInsertElement(V, B.CreateAlignedLoad(EltTy, P, A), K);
-      else
+      } else if (L) {
+        Value *Byte = B.CreateZExt(B.CreateAlignedLoad(EltTy, P, A), IT);
+        V = B.CreateOr(V, B.CreateShl(Byte, 8 * K));
+      } else if (VT) {
         B.CreateAlignedStore(B.CreateExtractElement(S->getValueOperand(), K),
                              P, A);
+      } else {
+        Value *Byte =
+            B.CreateTrunc(B.CreateLShr(S->getValueOperand(), 8 * K), EltTy);
+        B.CreateAlignedStore(Byte, P, A);
+      }
     }
     if (L)
       L->replaceAllUsesWith(V);
@@ -1066,7 +1082,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     return A.getType()->isPointerTy() && !A.hasByValAttr() &&
            A.getType()->getPointerAddressSpace() == /*CrossWorkgroup=*/1;
   };
-  scalarizeUnalignedVectorAccesses(*NewF);
+  scalarizeUnalignedAccesses(*NewF);
   if (PhysicalPointerLowering::needed(*NewF)) {
     // The runtime passes no address for the buffer of large private arrays.
     if (any_of(F.args(), [](Argument &A) {
