@@ -120,6 +120,16 @@
 // CHIPSTAR-VK-SAME: "-emit-obj" "-mllvm" "-spirv-ext=+SPV_EXT_shader_atomic_float_add,+SPV_EXT_shader_atomic_float_min_max,+SPV_KHR_shader_clock" "-mllvm" "-hipspv-defer-unsupported" {{".*bc"}} "-o" "{{.*img}}"
 //  CHIPSTAR-VK-NOT: llvm-spirv
 
+// Vulkan device compiles keep math calls: an intrinsic would become a GLSL
+// instruction, which has no double form.
+// RUN: %clang -### --no-default-config -c -fno-math-errno \
+// RUN:   --target=x86_64-linux-gnu --offload=spirv64-unknown-chipstar-shadervulkan \
+// RUN:   -nogpuinc -nogpulib --hip-path="%S/Inputs/hipspv" %s \
+// RUN: 2>&1 | FileCheck %s --check-prefix=CHIPSTAR-VK-ERRNO
+
+// CHIPSTAR-VK-ERRNO: "-triple" "spirv64-unknown-chipstar-shadervulkan"
+// CHIPSTAR-VK-ERRNO-SAME: "-fmath-errno"
+
 // Check unknown linker options are ignored - such as ones that are targeted at
 // spirv-link. HIPSPV toolchain does linking via llvm-link.
 // RUN: %clang -### --no-default-config -o %t.dummy.img \

@@ -288,6 +288,11 @@ void HIPSPVToolChain::addClangTargetOptions(
        // TODO: Allow autovectorization when SPIR-V backend arrives.
        "-mllvm", "-vectorize-loops=false", "-mllvm", "-vectorize-slp=false"});
 
+  // Vulkan has no double transcendentals: math calls must stay calls to the
+  // device library, even with -fno-math-errno.
+  if (getTriple().getEnvironment() == llvm::Triple::ShaderVulkan)
+    CC1Args.push_back("-fmath-errno");
+
   // Default to "hidden" visibility, as object level linking will not be
   // supported for the foreseeable future.
   if (!DriverArgs.hasArg(options::OPT_fvisibility_EQ,
