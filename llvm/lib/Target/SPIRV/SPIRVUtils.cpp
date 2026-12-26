@@ -1179,7 +1179,8 @@ MachineInstr *getDef(const MachineOperand &MO, const MachineRegisterInfo *MRI) {
 MachineInstr *getImm(const MachineOperand &MO, const MachineRegisterInfo *MRI) {
   if (MachineInstr *Def = getDef(MO, MRI)) {
     if (Def->getOpcode() == TargetOpcode::G_CONSTANT ||
-        Def->getOpcode() == SPIRV::OpConstantI)
+        Def->getOpcode() == SPIRV::OpConstantI ||
+        Def->getOpcode() == SPIRV::OpConstantNull)
       return Def;
   }
   return nullptr;
@@ -1191,6 +1192,8 @@ int64_t foldImm(const MachineOperand &MO, const MachineRegisterInfo *MRI) {
       return Def->getOperand(2).getImm();
     if (Def->getOpcode() == TargetOpcode::G_CONSTANT)
       return Def->getOperand(1).getCImm()->getZExtValue();
+    if (Def->getOpcode() == SPIRV::OpConstantNull)
+      return 0;
   }
   llvm_unreachable("Unexpected integer constant pattern");
 }
