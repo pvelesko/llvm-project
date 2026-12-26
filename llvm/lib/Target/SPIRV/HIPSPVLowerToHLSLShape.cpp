@@ -281,6 +281,8 @@ static void scalarizeUnalignedAccesses(Function &F) {
     Type *Ty = getLoadStoreType(&I);
     auto *VT = dyn_cast<FixedVectorType>(Ty);
     auto *IT = dyn_cast<IntegerType>(Ty);
+    if (Ty->isFloatingPointTy()) // split as the integer of the same width
+      IT = IntegerType::get(F.getContext(), Ty->getPrimitiveSizeInBits());
     Value *Ptr = getLoadStorePointerOperand(&I);
     if ((!VT && !(IT && IT->getBitWidth() % 8 == 0)) ||
         Ptr->getType()->getPointerAddressSpace() != 1 ||
@@ -292,6 +294,9 @@ static void scalarizeUnalignedAccesses(Function &F) {
       continue;
     unsigned N = VT ? VT->getNumElements() : IT->getBitWidth() / 8;
     IRBuilder<> B(&I);
+    Value *Stored = S ? S->getValueOperand() : nullptr;
+    if (S && !VT)
+      Stored = B.CreateBitCast(Stored, IT);
     Value *V = nullptr;
     if (L)
       V = VT ? static_cast<Value *>(PoisonValue::get(VT))
@@ -305,14 +310,14 @@ static void scalarizeUnalignedAccesses(Function &F) {
         Value *Byte = B.CreateZExt(B.CreateAlignedLoad(EltTy, P, A), IT);
         V = B.CreateOr(V, B.CreateShl(Byte, 8 * K));
       } else if (VT) {
-        B.CreateAlignedStore(B.CreateExtractElement(S->getValueOperand(), K),
-                             P, A);
+        B.CreateAlignedStore(B.CreateExtractElement(Stored, K), P, A);
       } else {
-        Value *Byte =
-            B.CreateTrunc(B.CreateLShr(S->getValueOperand(), 8 * K), EltTy);
+        Value *Byte = B.CreateTrunc(B.CreateLShr(Stored, 8 * K), EltTy);
         B.CreateAlignedStore(Byte, P, A);
       }
     }
+    if (L && !VT)
+      V = B.CreateBitCast(V, Ty);
     if (L)
       L->replaceAllUsesWith(V);
     I.eraseFromParent();

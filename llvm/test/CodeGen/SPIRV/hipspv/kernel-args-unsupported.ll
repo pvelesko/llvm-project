@@ -31,8 +31,6 @@
 ; CHECK-DAG: error: {{.*}} in function cexpr_global {{.*}}: unsupported global or generic pointer
 ; CHECK-DAG: error: {{.*}} in function wide_vec {{.*}}: unsupported use of pointer argument 0
 ; CHECK-DAG: error: {{.*}} in function wide_dim {{.*}}: call to undefined function _Z14get_num_groupsj
-; CHECK-DAG: error: {{.*}} in function misaligned {{.*}}: unsupported use of pointer argument 0 by store
-; CHECK-DAG: error: {{.*}} in function unknown_align {{.*}}: unsupported use of pointer argument 0 by store
 
 ; CHECK: @llvm.used = appending global [1 x ptr] [ptr @self_store]
 ; CHECK: @alias = available_externally alias void (ptr addrspace(3)), ptr @local_arg
@@ -233,18 +231,6 @@ define spir_kernel void @wide_dim(ptr addrspace(1) %p) {
 declare spir_func i64 @_Z14get_num_groupsj(i64)
 
 ; Byte offsets must be provably whole elements.
-define spir_kernel void @misaligned(ptr addrspace(1) %p) {
-  %g = getelementptr inbounds i8, ptr addrspace(1) %p, i64 2
-  store float 0.0, ptr addrspace(1) %g, align 2
-  ret void
-}
-
-define spir_kernel void @unknown_align(ptr addrspace(1) %p, i64 %j) {
-  %g = getelementptr inbounds i8, ptr addrspace(1) %p, i64 %j
-  store float 0.0, ptr addrspace(1) %g, align 1
-  ret void
-}
-
 ; Calls to kernels lowered before and after the caller.
 define spir_kernel void @calls_kernel(i32 %x) {
   call spir_func void @early_kernel(i32 %x)
