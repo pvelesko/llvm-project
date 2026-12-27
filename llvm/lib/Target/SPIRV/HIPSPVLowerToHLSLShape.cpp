@@ -27,6 +27,7 @@
 #include "SPIRV.h"
 #include "SPIRVBuiltins.h"
 #include "SPIRVUtils.h"
+#include "llvm/Analysis/Loads.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
@@ -1027,6 +1028,39 @@ static void storePointersAsAddresses(Function &F,
   }
 }
 
+// A load through a choice of two locals becomes a choice of two loads, so that
+// each local is addressed on its own.
+static void splitLoadsOfLocalSelects(Function &F) {
+  const DataLayout &DL = F.getDataLayout();
+  SmallVector<SelectInst *, 8> Selects;
+  for (Instruction &I : instructions(F))
+    if (auto *Sel = dyn_cast<SelectInst>(&I);
+        Sel && Sel->getType()->isPointerTy() && !Sel->use_empty())
+      Selects.push_back(Sel);
+  for (SelectInst *Sel : Selects) {
+    Value *T = Sel->getTrueValue(), *E = Sel->getFalseValue();
+    if (!all_of(Sel->users(), [&](User *U) {
+          auto *L = dyn_cast<LoadInst>(U);
+          return L && L->isSimple() && L->getType()->isSingleValueType() &&
+                 all_of(ArrayRef<Value *>{T, E}, [&](Value *P) {
+                   return isa<AllocaInst>(getUnderlyingObject(P)) &&
+                          isDereferenceableAndAlignedPointer(P, L->getType(),
+                                                             L->getAlign(), DL);
+                 });
+        }))
+      continue;
+    for (User *U : make_early_inc_range(Sel->users())) {
+      auto *L = cast<LoadInst>(U);
+      IRBuilder<> B(L);
+      Value *LT = B.CreateAlignedLoad(L->getType(), T, L->getAlign());
+      Value *LE = B.CreateAlignedLoad(L->getType(), E, L->getAlign());
+      L->replaceAllUsesWith(B.CreateSelect(Sel->getCondition(), LT, LE));
+      L->eraseFromParent();
+    }
+    Sel->eraseFromParent();
+  }
+}
+
 // A struct local indexed by a variable byte stride, or a shared byte array
 // stepped through byte by byte, has no access chain: address it as one byte
 // array, indexed by the byte offset, which the pointer cast legalizer handles.
@@ -1047,6 +1081,7 @@ static void addressByByteOffset(Function &F) {
     auto *AI = dyn_cast<AllocaInst>(Base);
     SmallVector<Value *, 32> Ptrs{Base};
     SmallVector<Use *, 32> Accesses;
+    SmallVector<Instruction *, 4> Lifetimes;
     bool ByteStride = false, Simple = true;
     for (unsigned N = 0; N < Ptrs.size(); ++N)
       for (Use &U : Ptrs[N]->uses()) {
@@ -1064,12 +1099,17 @@ static void addressByByteOffset(Function &F) {
         } else if (I && (isa<LoadInst>(I) || isa<StoreInst>(I)) &&
                    U.getOperandNo() == pointerOperandIndex(I)) {
           Accesses.push_back(&U);
+        } else if (I && I->isLifetimeStartOrEnd()) {
+          Lifetimes.push_back(I);
         } else {
           Simple = false;
         }
       }
     if (!ByteStride || !Simple)
       continue;
+    // Optional hints, and they do not apply to the new byte array.
+    for (Instruction *I : Lifetimes)
+      I->eraseFromParent();
     IRBuilder<> B(F.getContext());
     Type *IdxTy = DL.getIndexType(Base->getType());
     Type *BytesTy;
@@ -1331,6 +1371,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     I->replaceAllUsesWith(PoisonValue::get(I->getType()));
   for (Instruction *I : Dead)
     I->eraseFromParent();
+  splitLoadsOfLocalSelects(*NewF);
   addressByByteOffset(*NewF);
   SmallPtrSet<Function *, 8> Path, Done;
   if (std::string Msg = findUnsupported(*NewF, Path, Done); !Msg.empty())
