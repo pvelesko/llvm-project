@@ -129,6 +129,8 @@
 
 // CHIPSTAR-VK-ERRNO: "-triple" "spirv64-unknown-chipstar-shadervulkan"
 // CHIPSTAR-VK-ERRNO-SAME: "-fmath-errno"
+// -nogpulib keeps the device library: Vulkan takes its math from it.
+// CHIPSTAR-VK-ERRNO-SAME: "-mlink-builtin-bitcode" "{{.*}}hipspv-spirv64-unknown-chipstar-shadervulkan.bc"
 
 // Check unknown linker options are ignored - such as ones that are targeted at
 // spirv-link. HIPSPV toolchain does linking via llvm-link.

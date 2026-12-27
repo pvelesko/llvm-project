@@ -366,8 +366,11 @@ HIPSPVToolChain::getDeviceLibs(
     const llvm::opt::ArgList &DriverArgs, BoundArch BA,
     const Action::OffloadKind DeviceOffloadingKind) const {
   llvm::SmallVector<ToolChain::BitCodeLibraryInfo, 12> BCLibs;
+  // Vulkan takes its math from the device library, so -nogpulib (which CMake's
+  // chipStar HIP support passes) cannot drop it.
   if (!DriverArgs.hasFlag(options::OPT_offloadlib, options::OPT_no_offloadlib,
-                          true))
+                          true) &&
+      getTriple().getEnvironment() != llvm::Triple::ShaderVulkan)
     return {};
 
   ArgStringList LibraryPaths;
