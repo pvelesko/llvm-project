@@ -817,7 +817,7 @@ bool SPIRVEmitIntrinsicsImpl::walkLogicalAccessChainConstant(
   do {
     if (ArrayType *AT = dyn_cast<ArrayType>(CurType)) {
       uint64_t EltTypeSize = DL.getTypeAllocSize(AT->getElementType());
-      assert(Offset < AT->getNumElements() * EltTypeSize);
+      // Past the end is legal IR in code that never runs; index it as written.
       uint64_t Index = Offset / EltTypeSize;
       Offset = Offset - (Index * EltTypeSize);
       CurType = AT->getElementType();
