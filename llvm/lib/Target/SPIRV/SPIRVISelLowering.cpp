@@ -76,6 +76,15 @@ static bool typesLogicallyMatch(const SPIRVTypeInst Ty1,
   return false;
 }
 
+bool SPIRVTargetLowering::isLegalAddressingMode(const DataLayout &DL,
+                                                const AddrMode &AM, Type *Ty,
+                                                unsigned AS,
+                                                Instruction *I) const {
+  if (STI.isLogicalSPIRV())
+    return !AM.BaseGV && !AM.BaseOffs && !AM.Scale;
+  return TargetLowering::isLegalAddressingMode(DL, AM, Ty, AS, I);
+}
+
 unsigned SPIRVTargetLowering::getNumRegistersForCallingConv(
     LLVMContext &Context, CallingConv::ID CC, EVT VT) const {
   // This code avoids CallLowering fail inside getVectorTypeBreakdown

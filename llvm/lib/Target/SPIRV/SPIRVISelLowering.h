@@ -36,6 +36,11 @@ public:
   // prevent creation of jump tables
   bool areJTsAllowed(const Function *) const override { return false; }
 
+  // Stops CodeGenPrepare and LSR from building GEPs logical SPIR-V cannot take.
+  bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM,
+                             Type *Ty, unsigned AS,
+                             Instruction *I = nullptr) const override;
+
   // This is to prevent sexts of non-i64 vector indices which are generated
   // within general IRTranslator hence type generation for it is omitted.
   unsigned getVectorIdxWidth(const DataLayout &DL) const override { return 32; }
