@@ -1061,6 +1061,50 @@ static void splitLoadsOfLocalSelects(Function &F) {
   }
 }
 
+// A phi of one local and null, only dereferenced, is that local: the null path
+// cannot reach a load or store.
+static void forwardPhisOfLocalOrNull(Function &F) {
+  DominatorTree DT(F);
+  std::function<bool(Value *)> Dereferenced = [&](Value *V) {
+    return all_of(V->users(), [&](User *U) {
+      if (auto *G = dyn_cast<GetElementPtrInst>(U))
+        return Dereferenced(G);
+      return getLoadStorePointerOperand(U) == V;
+    });
+  };
+  SmallVector<PHINode *, 8> Phis;
+  for (BasicBlock &BB : F)
+    for (PHINode &Phi : BB.phis())
+      if (Phi.getType()->isPointerTy())
+        Phis.push_back(&Phi);
+  for (PHINode *Phi : Phis) {
+    Value *Local = nullptr;
+    if (!all_of(Phi->incoming_values(), [&](Value *V) {
+          if (isa<ConstantPointerNull, UndefValue>(V))
+            return true;
+          if (Local && Local != V)
+            return false;
+          Local = V;
+          return true;
+        }))
+      continue;
+    auto *I = dyn_cast_or_null<Instruction>(Local);
+    if (!I || !isa<AllocaInst>(getUnderlyingObject(I)) || !Dereferenced(Phi))
+      continue;
+    if (!DT.dominates(I, Phi)) {
+      // A constant offset into a local can be computed again here.
+      auto *G = dyn_cast<GetElementPtrInst>(I);
+      auto *AI = G ? dyn_cast<AllocaInst>(G->getPointerOperand()) : nullptr;
+      if (!AI || !AI->isStaticAlloca() || !G->hasAllConstantIndices())
+        continue;
+      I = G->clone();
+      I->insertBefore(Phi->getParent()->getFirstInsertionPt());
+    }
+    Phi->replaceAllUsesWith(I);
+    Phi->eraseFromParent();
+  }
+}
+
 // A struct local indexed by a variable byte stride, or a shared byte array
 // stepped through byte by byte, has no access chain: address it as one byte
 // array, indexed by the byte offset, which the pointer cast legalizer handles.
@@ -1371,6 +1415,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     I->replaceAllUsesWith(PoisonValue::get(I->getType()));
   for (Instruction *I : Dead)
     I->eraseFromParent();
+  forwardPhisOfLocalOrNull(*NewF);
   splitLoadsOfLocalSelects(*NewF);
   addressByByteOffset(*NewF);
   SmallPtrSet<Function *, 8> Path, Done;
