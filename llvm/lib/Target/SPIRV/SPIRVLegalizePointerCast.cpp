@@ -268,6 +268,12 @@ class SPIRVLegalizePointerCastImpl {
     }
     // An element of a private or shared byte array: advance its last index.
     auto *GEP = dyn_cast<IntrinsicInst>(BasePtr);
+    // A step by zero elements is the pointer it starts from.
+    if (GEP && GEP->getIntrinsicID() == Intrinsic::spv_gep &&
+        GEP->arg_size() == 3)
+      if (auto *Idx = dyn_cast<ConstantInt>(GEP->getArgOperand(2));
+          Idx && Idx->isZero())
+        return gepByteOffset(B, GEP->getArgOperand(1), ByteOffset);
     if (GEP && GEP->getIntrinsicID() == Intrinsic::spv_gep &&
         GEP->arg_size() >= 4) {
       SmallVector<Value *, 8> Args(GEP->args());
