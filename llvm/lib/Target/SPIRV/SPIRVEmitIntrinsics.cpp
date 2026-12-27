@@ -2654,6 +2654,9 @@ Instruction *SPIRVEmitIntrinsicsImpl::visitAllocaInst(AllocaInst &I) {
           false);
     ArraySize = I.getArraySize();
   }
+  auto *ByteArray = dyn_cast<ArrayType>(I.getAllocatedType());
+  if (ByteArray && !ByteArray->getElementType()->isIntegerTy(8))
+    ByteArray = nullptr;
   IRBuilder<> B(I.getParent());
   B.SetInsertPoint(&I);
   TrackConstants = false;
@@ -2666,6 +2669,11 @@ Instruction *SPIRVEmitIntrinsicsImpl::visitAllocaInst(AllocaInst &I) {
           : B.CreateIntrinsicWithoutFolding(Intrinsic::spv_alloca, {PtrTy},
                                             {B.getInt32(I.getAlign().value())});
   replaceAllUsesWithAndErase(B, &I, NewI);
+  // A byte array stays one: it must not take the type of its first access.
+  if (ByteArray && TM.getSubtargetImpl()->isLogicalSPIRV()) {
+    setInsertPointAfterDef(B, NewI);
+    GR->buildAssignPtr(B, ByteArray, NewI);
+  }
   return NewI;
 }
 

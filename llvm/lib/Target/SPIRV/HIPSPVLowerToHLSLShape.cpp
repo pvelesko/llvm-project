@@ -1024,6 +1024,65 @@ static void storePointersAsAddresses(Function &F,
   }
 }
 
+// A struct local indexed by a variable byte stride has no typed access chain:
+// declare it as bytes, which the pointer cast legalizer can index.
+static void retypeByteIndexedAllocas(Function &F) {
+  const DataLayout &DL = F.getDataLayout();
+  SmallVector<AllocaInst *, 4> Allocas;
+  for (Instruction &I : instructions(F))
+    if (auto *AI = dyn_cast<AllocaInst>(&I);
+        AI && AI->isStaticAlloca() && !AI->isArrayAllocation() &&
+        AI->getAllocatedType()->isStructTy())
+      Allocas.push_back(AI);
+  for (AllocaInst *AI : Allocas) {
+    SmallVector<Instruction *, 32> Ptrs{AI};
+    SmallVector<Use *, 32> Accesses;
+    bool ByteStride = false, Simple = true;
+    for (unsigned N = 0; N < Ptrs.size(); ++N)
+      for (Use &U : Ptrs[N]->uses()) {
+        auto *I = cast<Instruction>(U.getUser());
+        if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
+          auto *AT = dyn_cast<ArrayType>(G->getSourceElementType());
+          ByteStride |= AT && AT->getElementType()->isIntegerTy(8) &&
+                        !G->hasAllConstantIndices();
+          Ptrs.push_back(G);
+        } else if ((isa<LoadInst>(I) || isa<StoreInst>(I)) &&
+                   U.getOperandNo() == pointerOperandIndex(I)) {
+          Accesses.push_back(&U);
+        } else {
+          Simple = false;
+        }
+      }
+    if (!ByteStride || !Simple)
+      continue;
+    IRBuilder<> B(AI);
+    Type *IdxTy = DL.getIndexType(AI->getType());
+    Type *BytesTy =
+        ArrayType::get(B.getInt8Ty(), DL.getTypeAllocSize(AI->getAllocatedType()));
+    AllocaInst *Bytes = B.CreateAlloca(BytesTy, AI->getAddressSpace());
+    Bytes->setAlignment(AI->getAlign());
+    DenseMap<Value *, Value *> Offset{{AI, ConstantInt::get(IdxTy, 0)}};
+    // Ptrs lists every GEP after its base.
+    for (Instruction *P : drop_begin(Ptrs)) {
+      auto *G = cast<GetElementPtrInst>(P);
+      Value *Off =
+          gepByteOffset(DL, cast<GEPOperator>(G), IdxTy, G);
+      assert(Off && "GEP of a fixed size type has a byte offset");
+      B.SetInsertPoint(G);
+      Offset[G] = B.CreateAdd(Offset.lookup(G->getPointerOperand()), Off);
+    }
+    for (Use *U : Accesses) {
+      B.SetInsertPoint(cast<Instruction>(U->getUser()));
+      // Not folded at offset 0: the access would then retype the alloca.
+      U->set(B.Insert(GetElementPtrInst::CreateInBounds(
+          BytesTy, Bytes,
+          {ConstantInt::get(IdxTy, 0), Offset.lookup(U->get())})));
+    }
+    for (Instruction *P : reverse(Ptrs))
+      P->eraseFromParent();
+  }
+}
+
 static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
@@ -1249,6 +1308,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     I->replaceAllUsesWith(PoisonValue::get(I->getType()));
   for (Instruction *I : Dead)
     I->eraseFromParent();
+  retypeByteIndexedAllocas(*NewF);
   SmallPtrSet<Function *, 8> Path, Done;
   if (std::string Msg = findUnsupported(*NewF, Path, Done); !Msg.empty())
     return Fail(Msg);

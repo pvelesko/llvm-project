@@ -229,7 +229,11 @@ class SPIRVLegalizePointerCastImpl {
   }
 
   Value *gepByteOffset(IRBuilder<> &B, Value *BasePtr, unsigned ByteOffset) {
-    if (ByteOffset == 0)
+    Type *BaseTy = GR->findDeducedElementType(BasePtr);
+    bool IsByteArray = BaseTy && BaseTy->isArrayTy() &&
+                       BaseTy->getArrayElementType()->isIntegerTy(8);
+    // A byte array needs an element even for its first byte.
+    if (ByteOffset == 0 && !IsByteArray)
       return BasePtr;
 
     if (IntrinsicInst *ResourcePtr = getResourceGetPointer(BasePtr)) {
@@ -253,8 +257,42 @@ class SPIRVLegalizePointerCastImpl {
       GR->buildAssignPtr(B, I8Ty, ResourcePtrAtOffset);
       return ResourcePtrAtOffset;
     }
-    llvm_unreachable(
-        "byte layout pointer must come from spv.resource.getpointer");
+    if (IsByteArray) {
+      // A private or shared byte array itself.
+      Value *Args[] = {B.getInt1(true), BasePtr, B.getInt64(0),
+                       B.getInt64(ByteOffset)};
+      Value *Elem = B.CreateIntrinsic(
+          Intrinsic::spv_gep, {BasePtr->getType(), BasePtr->getType()}, {Args});
+      GR->buildAssignPtr(B, B.getInt8Ty(), Elem);
+      return Elem;
+    }
+    // An element of a private or shared byte array: advance its last index.
+    auto *GEP = dyn_cast<IntrinsicInst>(BasePtr);
+    if (GEP && GEP->getIntrinsicID() == Intrinsic::spv_gep &&
+        GEP->arg_size() >= 4) {
+      SmallVector<Value *, 8> Args(GEP->args());
+      Type *Ty = GR->findDeducedElementType(Args[1]);
+      for (Value *Idx : ArrayRef(Args).drop_front(3).drop_back()) {
+        if (auto *ST = dyn_cast_or_null<StructType>(Ty))
+          Ty = ST->getTypeAtIndex(cast<ConstantInt>(Idx)->getZExtValue());
+        else
+          Ty = Ty && Ty->isArrayTy() ? Ty->getArrayElementType() : nullptr;
+      }
+      Type *I8Ty = Type::getInt8Ty(B.getContext());
+      if (Ty && Ty->isArrayTy() && Ty->getArrayElementType() == I8Ty) {
+        Args.back() = B.CreateAdd(
+            Args.back(),
+            ConstantInt::get(Args.back()->getType(), ByteOffset));
+        if (auto *Add = dyn_cast<Instruction>(Args.back()))
+          buildAssignType(B, Add->getType(), Add);
+        Value *Next = B.CreateIntrinsic(
+            Intrinsic::spv_gep, {BasePtr->getType(), Args[1]->getType()},
+            {Args});
+        GR->buildAssignPtr(B, I8Ty, Next);
+        return Next;
+      }
+    }
+    llvm_unreachable("byte layout pointer must be a resource or a byte array");
   }
 
   Value *scalarToStoreInt(IRBuilder<> &B, Value *Scalar) {
@@ -346,6 +384,19 @@ class SPIRVLegalizePointerCastImpl {
                                  Value *OriginalPtr) {
     Type *OriginalElemTy = GR->findDeducedElementType(OriginalPtr);
     const DataLayout &DL = B.GetInsertBlock()->getModule()->getDataLayout();
+    // A raw address takes a typed access as is; only a resource is bytes.
+    if (!getResourceGetPointer(OriginalPtr) &&
+        OriginalPtr->getType()->getPointerAddressSpace() ==
+            storageClassToAddressSpace(
+                SPIRV::StorageClass::PhysicalStorageBufferEXT))
+      return false;
+
+    // A byte array keeps its type: an access at its start is split too.
+    if (OriginalElemTy && OriginalElemTy->isArrayTy() &&
+        OriginalElemTy->getArrayElementType()->isIntegerTy(8) &&
+        !getResourceGetPointer(OriginalPtr) && AccessTy->isSingleValueType())
+      return true;
+
     if (OriginalElemTy && OriginalElemTy == Type::getInt8Ty(B.getContext()) &&
         AccessTy->isSingleValueType() && DL.getTypeStoreSize(AccessTy) > 1)
       return true;
