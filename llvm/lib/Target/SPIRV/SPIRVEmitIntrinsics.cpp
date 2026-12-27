@@ -1982,6 +1982,23 @@ Instruction *SPIRVEmitIntrinsicsImpl::visitSwitchInst(SwitchInst &I) {
   return BrI;
 }
 
+// The type a global or a resource pointer is declared with, else null.
+static Type *getDeclaredPointeeType(Value *Ptr) {
+  if (auto *Cast = dyn_cast<IntrinsicInst>(Ptr);
+      Cast && Cast->getIntrinsicID() == Intrinsic::spv_ptrcast)
+    Ptr = Cast->getArgOperand(0);
+  if (auto *GV = dyn_cast<GlobalVariable>(Ptr))
+    return GV->getValueType();
+  auto *II = dyn_cast<IntrinsicInst>(Ptr);
+  if (!II || II->getIntrinsicID() != Intrinsic::spv_resource_getpointer)
+    return nullptr;
+  auto *Handle = dyn_cast<TargetExtType>(II->getOperand(0)->getType());
+  if (!Handle || Handle->getName() != "spirv.VulkanBuffer")
+    return nullptr;
+  auto *Array = dyn_cast<ArrayType>(Handle->getTypeParameter(0));
+  return Array ? Array->getElementType() : nullptr;
+}
+
 static bool isFirstIndexZero(const GetElementPtrInst *GEP) {
   return GEP->getNumIndices() > 0 && match(GEP->getOperand(1), m_Zero());
 }
@@ -2131,6 +2148,19 @@ SPIRVEmitIntrinsicsImpl::visitGetElementPtrInst(GetElementPtrInst &I) {
   SmallVector<Value *, 4> Args;
   Args.push_back(B.getInt1(I.isInBounds()));
   llvm::append_range(Args, I.operands());
+  // A GEP into the struct that starts a resource block or global: LLVM drops
+  // the all-zero step into it, but an access chain has to name it.
+  if (TM.getSubtargetImpl()->isLogicalSPIRV() &&
+      isa<StructType>(I.getSourceElementType()) && isFirstIndexZero(&I)) {
+    Type *Ty = getDeclaredPointeeType(I.getPointerOperand());
+    unsigned Depth = 0;
+    for (; Ty && Ty != I.getSourceElementType(); ++Depth) {
+      auto *ST = dyn_cast<StructType>(Ty);
+      Ty = ST && ST->getNumElements() ? ST->getElementType(0) : nullptr;
+    }
+    if (Ty)
+      Args.insert(Args.begin() + 2, Depth, B.getInt32(0));
+  }
   Instruction *NewI =
       B.CreateIntrinsicWithoutFolding(Intrinsic::spv_gep, {Types}, {Args});
   replaceAllUsesWithAndErase(B, &I, NewI);
