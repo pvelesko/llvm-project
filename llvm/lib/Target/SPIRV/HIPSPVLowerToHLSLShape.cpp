@@ -764,19 +764,6 @@ class PhysicalPointerLowering {
     if (!I)
       return nullptr;
     IRBuilder<> B(I);
-    if (auto *Phi = dyn_cast<PHINode>(I)) {
-      auto *NP = B.CreatePHI(I64, Phi->getNumIncomingValues());
-      Addr[V] = NP;
-      for (auto [In, BB] : zip(Phi->incoming_values(), Phi->blocks())) {
-        Value *A = addressOf(In);
-        if (!A) {
-          Addr[V] = nullptr;
-          return nullptr;
-        }
-        NP->addIncoming(A, BB);
-      }
-      return NP;
-    }
     // A value of unreachable code may use itself.
     Addr[V] = nullptr;
     Value *A = nullptr;
@@ -862,9 +849,25 @@ public:
     for (Instruction &I : instructions(F))
       if (isBufferPtr(&I))
         Ptrs.push_back(&I);
+    // Every loop of pointers goes through a phi: give the phis their address
+    // first, so the order the values are visited in does not matter.
+    SmallVector<std::pair<PHINode *, PHINode *>, 8> Phis;
+    for (Instruction *I : Ptrs)
+      if (auto *Phi = dyn_cast<PHINode>(I)) {
+        auto *NP = IRBuilder<>(Phi).CreatePHI(I64, Phi->getNumIncomingValues());
+        Addr[Phi] = NP;
+        Phis.push_back({Phi, NP});
+      }
     for (Instruction *I : Ptrs)
       if (!addressOf(I))
         return I;
+    for (auto [Phi, NP] : Phis)
+      for (auto [In, BB] : zip(Phi->incoming_values(), Phi->blocks())) {
+        Value *A = addressOf(In);
+        if (!A)
+          return Phi;
+        NP->addIncoming(A, BB);
+      }
     Type *PhysTy = PointerType::get(F.getContext(), PhysicalAS);
     for (Instruction &I : make_early_inc_range(instructions(F))) {
       if (isBufferPtr(&I))
