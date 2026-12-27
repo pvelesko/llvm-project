@@ -1337,8 +1337,29 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
   F.eraseFromParent();
 }
 
+// __builtin_sqrtf may become a libm call, undefined without the device library
+// (-nogpulib, which CMake's chipStar HIP support passes).
+static bool lowerSqrtfLibcall(Module &M) {
+  Function *F = M.getFunction("sqrtf");
+  if (!F || !F->isDeclaration())
+    return false;
+  Type *FloatTy = Type::getFloatTy(M.getContext());
+  if (F->getFunctionType() != FunctionType::get(FloatTy, {FloatTy}, false))
+    return false;
+  for (User *U : make_early_inc_range(F->users()))
+    if (auto *CI = dyn_cast<CallInst>(U); CI && CI->getCalledFunction() == F) {
+      Value *Sqrt = IRBuilder<>(CI).CreateUnaryIntrinsic(Intrinsic::sqrt,
+                                                         CI->getArgOperand(0),
+                                                         CI);
+      CI->replaceAllUsesWith(Sqrt);
+      CI->eraseFromParent();
+    }
+  return true;
+}
+
 static bool lowerModule(Module &M) {
   bool Changed = lowerWorkItemBuiltins(M);
+  Changed |= lowerSqrtfLibcall(M);
   SmallVector<Function *, 8> Kernels;
   for (Function &F : M)
     if (F.getCallingConv() == CallingConv::SPIR_KERNEL && !F.isDeclaration())
