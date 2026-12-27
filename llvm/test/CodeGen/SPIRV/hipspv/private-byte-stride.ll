@@ -20,3 +20,13 @@ define spir_kernel void @k(ptr addrspace(1) %out, i64 %i) {
   store i32 %v, ptr addrspace(1) %out, align 4
   ret void
 }
+
+; The same with a plain byte stride.
+define spir_kernel void @k2(ptr addrspace(1) %out, i64 %i) {
+  %s = alloca { i32, i32, [24 x i8] }, align 8
+  store i32 7, ptr %s, align 4
+  %e = getelementptr inbounds i8, ptr %s, i64 %i
+  %v = load i32, ptr %e, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}

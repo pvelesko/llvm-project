@@ -1042,9 +1042,10 @@ static void retypeByteIndexedAllocas(Function &F) {
       for (Use &U : Ptrs[N]->uses()) {
         auto *I = cast<Instruction>(U.getUser());
         if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
-          auto *AT = dyn_cast<ArrayType>(G->getSourceElementType());
-          ByteStride |= AT && AT->getElementType()->isIntegerTy(8) &&
-                        !G->hasAllConstantIndices();
+          Type *Stride = G->getSourceElementType();
+          if (auto *AT = dyn_cast<ArrayType>(Stride))
+            Stride = AT->getElementType();
+          ByteStride |= Stride->isIntegerTy(8) && !G->hasAllConstantIndices();
           Ptrs.push_back(G);
         } else if ((isa<LoadInst>(I) || isa<StoreInst>(I)) &&
                    U.getOperandNo() == pointerOperandIndex(I)) {
