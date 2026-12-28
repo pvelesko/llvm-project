@@ -480,7 +480,10 @@ SPIRV::Scope::Scope getMemScope(const Triple &TT, LLVMContext &Ctx,
   if (Id == llvm::SyncScope::SingleThread)
     return SPIRV::Scope::Invocation;
   else if (Id == llvm::SyncScope::System)
-    return SPIRV::Scope::CrossDevice;
+    // Vulkan has no CrossDevice scope.
+    return TT.getEnvironment() == Triple::ShaderVulkan
+               ? SPIRV::Scope::Device
+               : SPIRV::Scope::CrossDevice;
   else if (Id == SubGroup)
     return SPIRV::Scope::Subgroup;
   else if (Id == WorkGroup)
