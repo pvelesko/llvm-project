@@ -4976,6 +4976,20 @@ bool SPIRVInstructionSelector::selectConst(Register ResVReg,
   if (ResType.isPointer() || TpOpcode == SPIRV::OpTypeEvent) {
     assert(Opcode == TargetOpcode::G_CONSTANT &&
            I.getOperand(1).getCImm()->isZero());
+    // OpConstantNull is not allowed for physical storage buffer pointers.
+    if (ResType.isPointer() &&
+        GR.getPointerStorageClass(ResType) ==
+            SPIRV::StorageClass::PhysicalStorageBufferEXT) {
+      SPIRVTypeInst IntTy = GR.getOrCreateSPIRVIntegerType(64, I, TII);
+      Register Zero = GR.getOrCreateConstInt(0, I, IntTy, TII);
+      BuildMI(*I.getParent(), I, I.getDebugLoc(),
+              TII.get(SPIRV::OpConvertUToPtr))
+          .addDef(ResVReg)
+          .addUse(GR.getSPIRVTypeID(ResType))
+          .addUse(Zero)
+          .constrainAllUses(TII, TRI, RBI);
+      return true;
+    }
     MachineBasicBlock &DepMBB = I.getMF()->front();
     MachineIRBuilder MIRBuilder(DepMBB, DepMBB.getFirstNonPHI());
     Reg = GR.getOrCreateConstNullPtr(MIRBuilder, ResType);

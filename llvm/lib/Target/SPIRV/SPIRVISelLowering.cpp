@@ -231,6 +231,11 @@ static SPIRVTypeInst createNewPtrType(SPIRVGlobalRegistry &GR, MachineInstr &I,
       static_cast<SPIRV::StorageClass::StorageClass>(
           OpType->getOperand(1).getImm());
   MachineIRBuilder MIB(I);
+  // Physical pointers need a laid out pointee, which only the Type overload
+  // provides.
+  if (SC == SPIRV::StorageClass::PhysicalStorageBufferEXT)
+    return GR.getOrCreateSPIRVPointerType(
+        ReuseType ? GR.getTypeForSPIRVType(ResType) : ResTy, MIB, SC);
   SPIRVTypeInst NewBaseType =
       ReuseType ? ResType
                 : GR.getOrCreateSPIRVType(
