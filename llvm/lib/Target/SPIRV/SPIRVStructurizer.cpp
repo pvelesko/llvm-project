@@ -1012,11 +1012,10 @@ class SPIRVStructurizerImpl {
 
       // A branch from outside the construct into the merge block would bypass
       // the header: then only the edges from inside get a merge block.
+      DT.recalculate(F);
       SmallSetVector<BasicBlock *, 4> Inside;
       bool Entered = false;
       for (BasicBlock *Pred : predecessors(Merge)) {
-        if (!DT.isReachableFromEntry(Pred))
-          continue;
         if (DT.dominates(Header, Pred))
           Inside.insert(Pred);
         else
@@ -1033,7 +1032,6 @@ class SPIRVStructurizerImpl {
           SplitInstruction = SplitInstruction->getPrevNode();
         NewMerge = Merge->splitBasicBlockBefore(SplitInstruction, "new.merge");
       }
-      DT.recalculate(F);
 
       IRBuilder<> Builder(Header);
       Builder.SetInsertPoint(Header->getTerminator());
