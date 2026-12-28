@@ -677,13 +677,21 @@ class SPIRVLegalizePointerCastImpl {
 
   // Replaces the load instruction to get rid of the ptrcast used as source
   // operand.
+  // No object lives at null in shared memory, and it cannot be indexed.
+  static bool isNullShared(Value *Ptr) {
+    return isa<ConstantPointerNull>(Ptr) &&
+           Ptr->getType()->getPointerAddressSpace() == 3;
+  }
+
   void transformLoad(IRBuilder<> &B, LoadInst *LI, Value *CastedOperand,
                      Value *OriginalOperand) {
     Type *ToTy = GR->findDeducedElementType(CastedOperand);
     B.SetInsertPoint(LI);
 
     Value *Output =
-        buildLegalizedLoad(B, ToTy, OriginalOperand, LI, CastedOperand);
+        isNullShared(OriginalOperand) && ToTy->isSingleValueType()
+            ? Constant::getNullValue(LI->getType())
+            : buildLegalizedLoad(B, ToTy, OriginalOperand, LI, CastedOperand);
     if (!Output)
       return;
 
@@ -826,7 +834,8 @@ class SPIRVLegalizePointerCastImpl {
   void transformStore(IRBuilder<> &B, Instruction *IllegalStore, Value *Src,
                       Value *Dst, Value *CastedOperand, Align Alignment) {
     B.SetInsertPoint(IllegalStore);
-    buildLegalizedStore(B, Src, Dst, Alignment, CastedOperand, IllegalStore);
+    if (!isNullShared(Dst))
+      buildLegalizedStore(B, Src, Dst, Alignment, CastedOperand, IllegalStore);
     DeadInstructions.push_back(IllegalStore);
   }
 
