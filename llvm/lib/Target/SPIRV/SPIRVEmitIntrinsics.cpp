@@ -1707,9 +1707,9 @@ void SPIRVEmitIntrinsicsImpl::preprocessUndefsAndPoisons(IRBuilder<> &B) {
       // Scalar undef or extensionless scalar poison is directly translatable.
       if (IsScalar && !AsPoison)
         continue;
-      // Scalar poison in a phi materializes in the incoming block. Everything
-      // else materializes right before I.
-      if (IsScalar && Phi)
+      // A phi's operand materializes in the incoming block. Everything else
+      // materializes right before I.
+      if (Phi)
         B.SetInsertPoint(Phi->getIncomingBlock(Idx)->getTerminator());
       else if (!BPrepared) {
         setInsertPointSkippingPhis(B, I);
