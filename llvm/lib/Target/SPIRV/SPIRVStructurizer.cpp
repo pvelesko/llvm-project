@@ -12,8 +12,6 @@
 #include "SPIRV.h"
 #include "SPIRVSubtarget.h"
 #include "SPIRVUtils.h"
-#include "llvm/ADT/SetVector.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -1010,28 +1008,11 @@ class SPIRVStructurizerImpl {
         continue;
       }
 
-      // A branch from outside the construct into the merge block would bypass
-      // the header: then only the edges from inside get a merge block.
-      DT.recalculate(F);
-      SmallSetVector<BasicBlock *, 4> Inside;
-      bool Entered = false;
-      for (BasicBlock *Pred : predecessors(Merge)) {
-        if (DT.dominates(Header, Pred))
-          Inside.insert(Pred);
-        else
-          Entered = true;
-      }
-
-      BasicBlock *NewMerge;
-      if (Entered && !Inside.empty()) {
-        NewMerge = SplitBlockPredecessors(Merge, Inside.getArrayRef(),
-                                          ".new.merge");
-      } else {
-        Instruction *SplitInstruction = Merge->getTerminator();
-        if (isMergeInstruction(SplitInstruction->getPrevNode()))
-          SplitInstruction = SplitInstruction->getPrevNode();
-        NewMerge = Merge->splitBasicBlockBefore(SplitInstruction, "new.merge");
-      }
+      Instruction *SplitInstruction = Merge->getTerminator();
+      if (isMergeInstruction(SplitInstruction->getPrevNode()))
+        SplitInstruction = SplitInstruction->getPrevNode();
+      BasicBlock *NewMerge =
+          Merge->splitBasicBlockBefore(SplitInstruction, "new.merge");
 
       IRBuilder<> Builder(Header);
       Builder.SetInsertPoint(Header->getTerminator());
