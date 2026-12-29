@@ -606,6 +606,11 @@ public:
     return offsetOf(V, DL.getIndexType(Arg.getType()), true);
   }
 
+  bool derives(Value *V) const {
+    auto *I = dyn_cast<Instruction>(V);
+    return V == &Arg || (I && Derived.contains(I));
+  }
+
   ArrayRef<ICmpInst *> compares() { return Compares; }
   void forget(ICmpInst *C) { erase(Compares, C); }
 
@@ -1352,7 +1357,8 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     R->setFields(cast<Instruction>(Fields[A.getArgNo()]),
                  AddrFields[A.getArgNo()], [&, R](Value *V) -> Value * {
                    for (auto &Q : Rewriters)
-                     if (Q && Q.get() != R)
+                     // Asking non-owners to ask each other is factorial.
+                     if (Q && Q.get() != R && Q->derives(V))
                        if (Value *Addr = Q->addressOf(V))
                          return Addr;
                    return nullptr;
