@@ -894,10 +894,11 @@ public:
           return &I;
         I.setOperand(Idx, B.CreateIntToPtr(A, PhysTy));
         // Other invocations write this memory between barriers, and a
-        // physical pointer cannot be decorated Coherent.
-        if (auto *L = dyn_cast<LoadInst>(&I))
+        // physical pointer cannot be decorated Coherent. Atomics need none, and
+        // their Volatile semantics requires the Vulkan memory model.
+        if (auto *L = dyn_cast<LoadInst>(&I); L && !L->isAtomic())
           L->setVolatile(true);
-        else if (auto *St = dyn_cast<StoreInst>(&I))
+        else if (auto *St = dyn_cast<StoreInst>(&I); St && !St->isAtomic())
           St->setVolatile(true);
       } else if (auto *Cmp = dyn_cast<ICmpInst>(&I);
                  Cmp && any_of(Cmp->operands(), isBufferPtr)) {
