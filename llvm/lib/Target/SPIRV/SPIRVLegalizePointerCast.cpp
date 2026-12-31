@@ -236,6 +236,21 @@ class SPIRVLegalizePointerCastImpl {
     if (ByteOffset == 0 && !IsByteArray)
       return BasePtr;
 
+    // A constant address inside a byte array, as a fixed offset into dynamic
+    // shared memory folds to: index the array itself.
+    if (auto *CE = dyn_cast<ConstantExpr>(BasePtr)) {
+      const DataLayout &DL = B.GetInsertBlock()->getModule()->getDataLayout();
+      APInt Offset(DL.getIndexTypeSizeInBits(CE->getType()), 0);
+      auto *GV = dyn_cast<GlobalVariable>(CE->stripAndAccumulateConstantOffsets(
+          DL, Offset, /*AllowNonInbounds=*/true));
+      auto *ArrTy = GV ? dyn_cast<ArrayType>(GV->getValueType()) : nullptr;
+      if (ArrTy && ArrTy->getElementType()->isIntegerTy(8)) {
+        BasePtr = GV;
+        ByteOffset += Offset.getZExtValue();
+        IsByteArray = true;
+      }
+    }
+
     if (IntrinsicInst *ResourcePtr = getResourceGetPointer(BasePtr)) {
       Value *Handle = ResourcePtr->getOperand(0);
       Value *BaseOffset = ResourcePtr->getOperand(1);

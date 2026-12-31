@@ -1,0 +1,16 @@
+; RUN: llc -O2 -mtriple=spirv64-unknown-chipstar-shadervulkan %s -o - | FileCheck %s
+; RUN: %if spirv-tools %{ llc -O2 -mtriple=spirv64-unknown-chipstar-shadervulkan %s -o - -filetype=obj | spirv-val --target-env vulkan1.3 %}
+
+; A wider load or store at a constant offset into a shared byte array, whose
+; address is a constant expression, is split into bytes of the array.
+
+; CHECK: OpLoad
+; CHECK: OpStore
+
+@__chip_dyn_shared = internal addrspace(3) global [65536 x i8] poison
+
+define spir_kernel void @k() {
+  %v = load float, ptr addrspace(3) getelementptr inbounds nuw (i8, ptr addrspace(3) @__chip_dyn_shared, i64 76), align 4
+  store float %v, ptr addrspace(3) getelementptr inbounds nuw (i8, ptr addrspace(3) @__chip_dyn_shared, i64 128), align 4
+  ret void
+}
