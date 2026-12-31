@@ -945,6 +945,98 @@ public:
 };
 } // namespace
 
+// Shared memory pointers have no OpSelect without VariablePointers, so a select
+// between offsets of one addrspace(3) variable becomes a select of offsets.
+static void selectSharedOffsets(Function &F) {
+  const DataLayout &DL = F.getDataLayout();
+  Type *I64 = Type::getInt64Ty(F.getContext());
+  auto IsShared = [](const Value *V) {
+    return V->getType()->isPointerTy() &&
+           V->getType()->getPointerAddressSpace() == /*Workgroup=*/3;
+  };
+  // Whether V is null or an offset of the variable GV, which is set on the way.
+  std::function<bool(Value *, GlobalVariable *&)> FindVar =
+      [&](Value *V, GlobalVariable *&GV) {
+        if (isa<ConstantPointerNull>(V))
+          return true;
+        if (auto *G = dyn_cast<GlobalVariable>(V)) {
+          if (GV && GV != G)
+            return false;
+          GV = G;
+          return true;
+        }
+        if (auto *G = dyn_cast<GEPOperator>(V))
+          return FindVar(G->getPointerOperand(), GV);
+        auto *Sel = dyn_cast<SelectInst>(V);
+        return Sel && FindVar(Sel->getTrueValue(), GV) &&
+               FindVar(Sel->getFalseValue(), GV);
+      };
+  // One more than V's byte offset in its variable; zero for null.
+  DenseMap<Value *, Value *> Offsets;
+  std::function<Value *(Value *, Instruction *)> Offset =
+      [&](Value *V, Instruction *At) -> Value * {
+    if (isa<ConstantPointerNull>(V))
+      return ConstantInt::get(I64, 0);
+    if (isa<GlobalVariable>(V))
+      return ConstantInt::get(I64, 1);
+    if (Value *O = Offsets.lookup(V))
+      return O;
+    if (auto *I = dyn_cast<Instruction>(V))
+      At = I;
+    Value *O;
+    if (auto *Sel = dyn_cast<SelectInst>(V)) {
+      Value *T = Offset(Sel->getTrueValue(), At);
+      Value *E = Offset(Sel->getFalseValue(), At);
+      O = IRBuilder<>(At).CreateSelect(Sel->getCondition(), T, E);
+    } else {
+      auto *G = cast<GEPOperator>(V);
+      Value *Base = Offset(G->getPointerOperand(), At);
+      O = IRBuilder<>(At).CreateAdd(Base, gepByteOffset(DL, G, I64, At));
+    }
+    Offsets[V] = O;
+    return O;
+  };
+  std::function<bool(Value *)> HasSelect = [&](Value *V) {
+    if (auto *G = dyn_cast<GEPOperator>(V))
+      return HasSelect(G->getPointerOperand());
+    return isa<SelectInst>(V);
+  };
+  SmallVector<ICmpInst *, 8> Compares;
+  SmallVector<SelectInst *, 8> Selects;
+  for (Instruction &I : instructions(F)) {
+    GlobalVariable *GV = nullptr;
+    if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+      Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
+      if (IsShared(L) && (HasSelect(L) || HasSelect(R)) && FindVar(L, GV) &&
+          FindVar(R, GV))
+        Compares.push_back(Cmp);
+    } else if (auto *Sel = dyn_cast<SelectInst>(&I);
+               Sel && IsShared(Sel) && FindVar(Sel, GV) && GV) {
+      Selects.push_back(Sel);
+    }
+  }
+  for (ICmpInst *Cmp : Compares) {
+    Value *L = Offset(Cmp->getOperand(0), Cmp);
+    Value *R = Offset(Cmp->getOperand(1), Cmp);
+    Cmp->replaceAllUsesWith(
+        IRBuilder<>(Cmp).CreateICmp(Cmp->getPredicate(), L, R));
+    Cmp->eraseFromParent();
+  }
+  SmallVector<std::pair<SelectInst *, Value *>, 8> Pointers;
+  for (SelectInst *Sel : Selects) {
+    GlobalVariable *GV = nullptr;
+    FindVar(Sel, GV);
+    Value *O = Offset(Sel, Sel);
+    IRBuilder<> B(Sel);
+    Pointers.push_back({Sel, B.CreateGEP(B.getInt8Ty(), GV,
+                                         B.CreateSub(O, B.getInt64(1)))});
+  }
+  for (auto [Sel, Ptr] : Pointers)
+    Sel->replaceAllUsesWith(Ptr);
+  for (auto [Sel, Ptr] : Pointers)
+    Sel->eraseFromParent();
+}
+
 // Whether type T, value V, or a constant V uses, holds a pointer to module
 // globals or generic memory, which have no Vulkan storage class.
 static bool hasUnsupportedPtrTy(Type *T) {
@@ -1280,6 +1372,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
       return Fail(Twine("unsupported use of a pointer loaded from memory by ") +
                   I->getOpcodeName());
   }
+  selectSharedOffsets(*NewF);
   storePointersAsAddresses(*NewF, IsBuffer);
   SmallVector<std::unique_ptr<BufferArgRewriter>, 8> Rewriters(F.arg_size());
   SmallVector<bool, 8> NeedAddr(F.arg_size()), Collected(F.arg_size());
