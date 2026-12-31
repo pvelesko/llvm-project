@@ -781,6 +781,19 @@ class PhysicalPointerLowering {
       Addr[V] = A;
       return A;
     }
+    // A field of a null struct pointer, as SPARTA's recombination has, in
+    // either of the forms it folds to.
+    if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      if (CE->getOpcode() == Instruction::IntToPtr)
+        if (auto *C = dyn_cast<ConstantInt>(CE->getOperand(0)))
+          return ConstantInt::get(I64, C->getZExtValue());
+      if (auto *G = dyn_cast<GEPOperator>(CE);
+          G && isa<ConstantPointerNull>(G->getPointerOperand())) {
+        APInt Off(DL.getIndexTypeSizeInBits(V->getType()), 0);
+        if (G->accumulateConstantOffset(DL, Off))
+          return ConstantInt::get(I64, Off.getSExtValue());
+      }
+    }
     auto *I = dyn_cast<Instruction>(V);
     if (!I)
       return nullptr;
