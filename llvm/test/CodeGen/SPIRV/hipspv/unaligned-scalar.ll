@@ -46,3 +46,16 @@ define spir_kernel void @store_f32(ptr addrspace(1) %p, float %v, i64 %i) {
   store float %v, ptr addrspace(1) %a, align 1
   ret void
 }
+
+; A pointer read from memory is generic: an i64 aligned to 4 is two i32.
+; CHECK-LABEL: define spir_func void @loaded_ptr_i64()
+; CHECK-COUNT-2: load volatile i32, ptr addrspace({{[0-9]+}}) {{.*}}, align 4
+; CHECK-COUNT-2: store volatile i32 {{.*}}, align 4
+; CHECK: ret void
+define spir_kernel void @loaded_ptr_i64(ptr addrspace(1) %s) {
+  %p = load ptr addrspace(4), ptr addrspace(1) %s, align 8
+  %v = load i64, ptr addrspace(4) %p, align 4
+  %q = getelementptr i8, ptr addrspace(4) %p, i64 12
+  store i64 %v, ptr addrspace(4) %q, align 4
+  ret void
+}

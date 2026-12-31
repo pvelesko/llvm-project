@@ -271,7 +271,8 @@ static Type *accessType(const Instruction *I) {
 // Splits each simple load or store of global memory that is not aligned to its
 // whole size, such as a <3 x i32> in a 12-byte struct or an i32 at a byte
 // offset, into one access per lane or byte: a buffer view is indexed in units
-// of its element type.
+// of its element type. A generic pointer holds a physical address, which only
+// needs scalar alignment, so it is split into alignment-sized pieces.
 static void scalarizeUnalignedAccesses(Function &F) {
   const DataLayout &DL = F.getDataLayout();
   for (Instruction &I : make_early_inc_range(instructions(F))) {
@@ -285,15 +286,28 @@ static void scalarizeUnalignedAccesses(Function &F) {
     if (Ty->isFloatingPointTy()) // split as the integer of the same width
       IT = IntegerType::get(F.getContext(), Ty->getPrimitiveSizeInBits());
     Value *Ptr = getLoadStorePointerOperand(&I);
-    if ((!VT && !(IT && IT->getBitWidth() % 8 == 0)) ||
-        Ptr->getType()->getPointerAddressSpace() != 1 ||
-        getLoadStoreAlignment(&I) >= DL.getTypeAllocSize(Ty))
+    unsigned AS = Ptr->getType()->getPointerAddressSpace();
+    Align Known = getLoadStoreAlignment(&I);
+    if ((AS != 1 && AS != 4) || (!VT && !IT) ||
+        Known >= DL.getTypeAllocSize(AS == 4 ? Ty->getScalarType() : Ty))
       continue;
-    Type *EltTy = VT ? VT->getElementType() : Type::getInt8Ty(F.getContext());
+    // Lanes would still be under-aligned: split the vector's bits instead.
+    if (VT && !VT->getElementType()->isPointerTy() &&
+        Known < DL.getTypeAllocSize(VT->getElementType())) {
+      IT = IntegerType::get(F.getContext(), DL.getTypeSizeInBits(VT));
+      VT = nullptr;
+    }
+    if (!VT && IT->getBitWidth() % 8 != 0)
+      continue;
+    uint64_t Chunk =
+        !VT && AS == 4 ? MinAlign(Known.value(), IT->getBitWidth() / 8) : 1;
+    Type *EltTy = VT ? VT->getElementType()
+                     : Type::getIntNTy(F.getContext(), 8 * Chunk);
     uint64_t EltSize = DL.getTypeAllocSize(EltTy);
     if (DL.getTypeSizeInBits(EltTy) != EltSize * 8)
       continue;
-    unsigned N = VT ? VT->getNumElements() : IT->getBitWidth() / 8;
+    unsigned N =
+        VT ? VT->getNumElements() : IT->getBitWidth() / (8 * Chunk);
     IRBuilder<> B(&I);
     Value *Stored = S ? S->getValueOperand() : nullptr;
     if (S && !VT)
@@ -304,17 +318,18 @@ static void scalarizeUnalignedAccesses(Function &F) {
              : ConstantInt::get(IT, 0);
     for (unsigned K = 0; K < N; ++K) {
       Value *P = B.CreateConstInBoundsGEP1_64(EltTy, Ptr, K);
-      Align A = commonAlignment(getLoadStoreAlignment(&I), K * EltSize);
+      Align A = commonAlignment(Known, K * EltSize);
       if (L && VT) {
         V = B.CreateInsertElement(V, B.CreateAlignedLoad(EltTy, P, A), K);
       } else if (L) {
-        Value *Byte = B.CreateZExt(B.CreateAlignedLoad(EltTy, P, A), IT);
-        V = B.CreateOr(V, B.CreateShl(Byte, 8 * K));
+        Value *Piece = B.CreateZExt(B.CreateAlignedLoad(EltTy, P, A), IT);
+        V = B.CreateOr(V, B.CreateShl(Piece, 8 * Chunk * K));
       } else if (VT) {
         B.CreateAlignedStore(B.CreateExtractElement(Stored, K), P, A);
       } else {
-        Value *Byte = B.CreateTrunc(B.CreateLShr(Stored, 8 * K), EltTy);
-        B.CreateAlignedStore(Byte, P, A);
+        Value *Piece =
+            B.CreateTrunc(B.CreateLShr(Stored, 8 * Chunk * K), EltTy);
+        B.CreateAlignedStore(Piece, P, A);
       }
     }
     if (L && !VT)
