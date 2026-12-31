@@ -40,3 +40,16 @@ l:
 e:
   ret void
 }
+
+; Two offsets are compared as integers too, as a vectorizer's alias check does.
+; CHECK-LABEL: define spir_func void @compare()
+; CHECK: icmp ult i64
+; CHECK: ret void
+define spir_kernel void @compare(ptr addrspace(1) %o, i64 %a, i64 %b) {
+  %x = getelementptr [4 x i8], ptr addrspace(3) getelementptr inbounds nuw (i8, ptr addrspace(3) @dyn, i64 72), i64 %a
+  %y = getelementptr [4 x i8], ptr addrspace(3) @dyn, i64 %b
+  %c = icmp ult ptr addrspace(3) %x, %y
+  %r = select i1 %c, float 1.0, float 2.0
+  store float %r, ptr addrspace(1) %o
+  ret void
+}

@@ -958,8 +958,9 @@ public:
 };
 } // namespace
 
-// Shared memory pointers have no OpSelect without VariablePointers, so a select
-// between offsets of one addrspace(3) variable becomes a select of offsets.
+// Shared memory pointers have no OpSelect or comparison without
+// VariablePointers, so those between offsets of one addrspace(3) variable
+// become selects and comparisons of offsets.
 static void selectSharedOffsets(Function &F) {
   const DataLayout &DL = F.getDataLayout();
   Type *I64 = Type::getInt64Ty(F.getContext());
@@ -1009,19 +1010,13 @@ static void selectSharedOffsets(Function &F) {
     Offsets[V] = O;
     return O;
   };
-  std::function<bool(Value *)> HasSelect = [&](Value *V) {
-    if (auto *G = dyn_cast<GEPOperator>(V))
-      return HasSelect(G->getPointerOperand());
-    return isa<SelectInst>(V);
-  };
   SmallVector<ICmpInst *, 8> Compares;
   SmallVector<SelectInst *, 8> Selects;
   for (Instruction &I : instructions(F)) {
     GlobalVariable *GV = nullptr;
     if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
       Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
-      if (IsShared(L) && (HasSelect(L) || HasSelect(R)) && FindVar(L, GV) &&
-          FindVar(R, GV))
+      if (IsShared(L) && FindVar(L, GV) && FindVar(R, GV) && GV)
         Compares.push_back(Cmp);
     } else if (auto *Sel = dyn_cast<SelectInst>(&I);
                Sel && IsShared(Sel) && FindVar(Sel, GV) && GV) {
