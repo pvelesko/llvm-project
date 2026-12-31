@@ -152,7 +152,8 @@ __clc_log(__CLC_FLOATN x)
   z1 = __clc_mad(mf, LOG10_2_HEAD, tv.s0);
   z2 = __clc_mad(poly, -LOG10E, mf * LOG10_2_TAIL) + tv.s1;
 #else
-  float2 tv = __CLC_USE_TABLE(log_tbl, indx);
+  float2 tv = (float2)(__CLC_USE_TABLE(loge_tbl_lo, indx),
+                       __CLC_USE_TABLE(loge_tbl_hi, indx));
   z1 = __clc_mad(mf, LOG2_HEAD, tv.s0);
   z2 = __clc_mad(mf, LOG2_TAIL, -poly) + tv.s1;
 #endif
@@ -235,7 +236,7 @@ __clc_log10(__CLC_HALFN x) {
 }
 #else
 __clc_log(__CLC_HALFN x) {
-  return __CLC_CONVERT_HALFN(__clc_log(__CLC_CONVERT_FLOATN(x));
+  return __CLC_CONVERT_HALFN(__clc_log(__CLC_CONVERT_FLOATN(x)));
 }
 #endif
 
