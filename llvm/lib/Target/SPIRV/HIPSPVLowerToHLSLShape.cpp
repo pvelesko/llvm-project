@@ -806,6 +806,9 @@ class PhysicalPointerLowering {
       Value *E = T ? addressOf(Sel->getFalseValue()) : nullptr;
       if (E)
         A = B.CreateSelect(Sel->getCondition(), T, E);
+    } else if (auto *Fr = dyn_cast<FreezeInst>(I)) {
+      if (Value *Op = addressOf(Fr->getOperand(0)))
+        A = B.CreateFreeze(Op);
     } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(I)) {
       if (isBufferPtr(ASC->getPointerOperand()))
         A = addressOf(ASC->getPointerOperand());
