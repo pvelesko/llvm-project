@@ -184,7 +184,8 @@ static uint64_t countLeaves(Type *T) {
 }
 
 // T with its packed structs unpacked where that keeps every offset, so that
-// it is aligned as its members require.
+// it is aligned as its members require. Trailing padding that an unpacked
+// member covers is dropped; the other members keep their indices.
 static Type *unpackedTy(const DataLayout &DL, Type *T) {
   if (auto *AT = dyn_cast<ArrayType>(T))
     return ArrayType::get(unpackedTy(DL, AT->getElementType()),
@@ -194,8 +195,28 @@ static Type *unpackedTy(const DataLayout &DL, Type *T) {
     return T;
   SmallVector<Type *, 8> Elts;
   bool Changed = ST->isPacked();
-  for (Type *E : ST->elements()) {
+  for (unsigned I = 0, N = ST->getNumElements(); I != N; ++I) {
+    Type *E = ST->getElementType(I);
     Elts.push_back(unpackedTy(DL, E));
+    // A packed member that needs tail padding can take the padding after it.
+    auto *P = dyn_cast<StructType>(E);
+    auto *Pad =
+        I + 2 == N ? dyn_cast<ArrayType>(ST->getElementType(I + 1)) : nullptr;
+    if (Elts.back() == E && P && P->isPacked() && Pad &&
+        Pad->getElementType()->isIntegerTy(8)) {
+      SmallVector<Type *, 8> Members;
+      for (Type *M : P->elements())
+        Members.push_back(unpackedTy(DL, M));
+      auto *G = StructType::get(T->getContext(), Members);
+      if (DL.getTypeAllocSize(G) ==
+              DL.getTypeAllocSize(P) + Pad->getNumElements() &&
+          DL.getStructLayout(G)->getMemberOffsets() ==
+              DL.getStructLayout(P)->getMemberOffsets()) {
+        Elts.back() = G;
+        Changed = true;
+        break;
+      }
+    }
     Changed |= Elts.back() != E;
   }
   // The runtime finds some structs by name.
@@ -204,7 +225,7 @@ static Type *unpackedTy(const DataLayout &DL, Type *T) {
   auto *UT = StructType::get(T->getContext(), Elts);
   const StructLayout *SL = DL.getStructLayout(ST), *UL = DL.getStructLayout(UT);
   if (SL->getSizeInBytes() != UL->getSizeInBytes() ||
-      SL->getMemberOffsets() != UL->getMemberOffsets())
+      SL->getMemberOffsets().take_front(Elts.size()) != UL->getMemberOffsets())
     return T;
   return UT;
 }
@@ -1554,7 +1575,9 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
       if (auto *FieldI = dyn_cast<Instruction>(Field))
         B.SetInsertPoint(FieldI->getNextNode());
       SmallVector<Value *, 4> Idx{B.getInt32(0)};
-      copyLeaves(B, T, Field, Copy, Idx, T, FieldTys[A.getArgNo()]);
+      // The block's type: it has no padding where an unpacked member covers it.
+      copyLeaves(B, FieldTys[A.getArgNo()], Field, Copy, Idx, T,
+                 FieldTys[A.getArgNo()]);
       A.replaceAllUsesWith(Copy);
       continue;
     }
