@@ -1226,16 +1226,19 @@ static void forwardPhisOfLocalOrNull(Function &F) {
   }
 }
 
-// A struct local indexed by a variable byte stride, or a shared byte array
-// stepped through byte by byte, has no access chain: address it as one byte
-// array, indexed by the byte offset, which the pointer cast legalizer handles.
+// A struct local indexed by a variable byte stride, a scalar local indexed at
+// run time, or a shared byte array stepped through byte by byte, has no access
+// chain: address it as one byte array, indexed by the byte offset, which the
+// pointer cast legalizer handles.
 static void addressByByteOffset(Function &F) {
   const DataLayout &DL = F.getDataLayout();
   SmallVector<Value *, 4> Bases;
   for (Instruction &I : instructions(F))
     if (auto *AI = dyn_cast<AllocaInst>(&I);
         AI && AI->isStaticAlloca() && !AI->isArrayAllocation() &&
-        AI->getAllocatedType()->isStructTy())
+        (AI->getAllocatedType()->isStructTy() ||
+         AI->getAllocatedType()->isIntegerTy() ||
+         AI->getAllocatedType()->isFloatingPointTy()))
       Bases.push_back(AI);
   for (GlobalVariable &GV : F.getParent()->globals())
     if (auto *AT = dyn_cast<ArrayType>(GV.getValueType());
@@ -1258,7 +1261,9 @@ static void addressByByteOffset(Function &F) {
           Type *Stride = G->getSourceElementType();
           if (auto *AT = dyn_cast<ArrayType>(Stride); AI && AT)
             Stride = AT->getElementType();
-          ByteStride |= Stride->isIntegerTy(8) &&
+          // A scalar has nothing to index, whatever the stride.
+          bool Scalar = AI && !AI->getAllocatedType()->isStructTy();
+          ByteStride |= (Scalar || Stride->isIntegerTy(8)) &&
                         (!AI || !G->hasAllConstantIndices());
           Ptrs.push_back(G);
         } else if (I && (isa<LoadInst>(I) || isa<StoreInst>(I)) &&
