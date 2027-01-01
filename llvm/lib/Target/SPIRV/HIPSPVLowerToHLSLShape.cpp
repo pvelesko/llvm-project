@@ -41,6 +41,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ReplaceConstant.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
@@ -1246,8 +1247,11 @@ static void addressByByteOffset(Function &F) {
   for (GlobalVariable &GV : F.getParent()->globals())
     if (auto *AT = dyn_cast<ArrayType>(GV.getValueType());
         AT && AT->getElementType()->isIntegerTy(8) &&
-        GV.getAddressSpace() == /*Workgroup=*/3)
+        GV.getAddressSpace() == /*Workgroup=*/3) {
+      // A constant address of it is a user too.
+      convertUsersOfConstantsToInstructions({&GV}, &F);
       Bases.push_back(&GV);
+    }
   for (Value *Base : Bases) {
     auto *AI = dyn_cast<AllocaInst>(Base);
     SmallVector<Value *, 32> Ptrs{Base};

@@ -14,3 +14,13 @@ define spir_kernel void @k() {
   store float %v, ptr addrspace(3) getelementptr inbounds nuw (i8, ptr addrspace(3) @__chip_dyn_shared, i64 128), align 4
   ret void
 }
+
+; A byte step from a constant address indexes the array by bytes too.
+define spir_kernel void @step() {
+  %g = getelementptr [4 x i8], ptr addrspace(3) @__chip_dyn_shared, i64 0
+  %p = getelementptr i8, ptr addrspace(3) %g, i64 4
+  store float 0.000000e+00, ptr addrspace(3) %p, align 4
+  %q = getelementptr i8, ptr addrspace(3) getelementptr inbounds nuw (i8, ptr addrspace(3) @__chip_dyn_shared, i64 72), i64 4
+  store float 0.000000e+00, ptr addrspace(3) %q, align 4
+  ret void
+}
