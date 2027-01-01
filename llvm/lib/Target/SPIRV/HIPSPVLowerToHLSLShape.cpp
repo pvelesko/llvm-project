@@ -1176,6 +1176,54 @@ static std::string findUnsupported(Function &G,
   return "";
 }
 
+// T with each pointer to buffer memory replaced by an address of its size.
+static Type *addressTy(Type *T) {
+  if (auto *PT = dyn_cast<PointerType>(T))
+    return is_contained({1u, 4u}, PT->getAddressSpace())
+               ? Type::getInt64Ty(T->getContext())
+               : T;
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    return ArrayType::get(addressTy(AT->getElementType()),
+                          AT->getNumElements());
+  auto *ST = dyn_cast<StructType>(T);
+  if (!ST)
+    return T;
+  SmallVector<Type *, 8> Elts;
+  for (Type *E : ST->elements())
+    Elts.push_back(addressTy(E));
+  if (equal(Elts, ST->elements()))
+    return T;
+  return StructType::get(T->getContext(), Elts, ST->isPacked());
+}
+
+// Once PhysicalPointerLowering has made the loads and stores of such pointers
+// addresses, the types of shared variables and their GEPs say so too.
+static void storeAddressesInShared(Function &F) {
+  Module &M = *F.getParent();
+  for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
+    if (GV.getAddressSpace() != /*Workgroup=*/3 || GV.isDeclaration())
+      continue;
+    // A constant GEP keeps the old type.
+    convertUsersOfConstantsToInstructions({&GV}, &F);
+    Type *T = addressTy(GV.getValueType());
+    if (T == GV.getValueType())
+      continue;
+    auto *New = new GlobalVariable(
+        M, T, GV.isConstant(), GV.getLinkage(), PoisonValue::get(T), "", &GV,
+        GV.getThreadLocalMode(), GV.getAddressSpace());
+    New->copyAttributesFrom(&GV);
+    New->copyMetadata(&GV, 0);
+    New->takeName(&GV);
+    GV.replaceAllUsesWith(New);
+    GV.eraseFromParent();
+  }
+  for (Instruction &I : instructions(F))
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      G->setSourceElementType(addressTy(G->getSourceElementType()));
+      G->setResultElementType(addressTy(G->getResultElementType()));
+    }
+}
+
 // Stores of a pointer to global memory store its address instead, which the
 // host reads back as the pointer.
 static void storePointersAsAddresses(Function &F,
@@ -1438,6 +1486,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     if (Instruction *I = PhysicalPointerLowering(*NewF).run())
       return Fail(Twine("unsupported use of a pointer loaded from memory by ") +
                   I->getOpcodeName());
+    storeAddressesInShared(*NewF);
   }
   selectSharedOffsets(*NewF);
   storePointersAsAddresses(*NewF, IsBuffer);
