@@ -53,3 +53,14 @@ define spir_kernel void @compare(ptr addrspace(1) %o, i64 %a, i64 %b) {
   store float %r, ptr addrspace(1) %o
   ret void
 }
+
+; Two pointers based on null need no variable to be compared as offsets.
+; CHECK-LABEL: define spir_func void @compare_null()
+; CHECK: ret void
+define spir_kernel void @compare_null(ptr addrspace(1) %o, i64 %a) {
+  %x = getelementptr [4 x i8], ptr addrspace(3) null, i64 %a
+  %c = icmp ult ptr addrspace(3) %x, null
+  %r = select i1 %c, float 1.0, float 2.0
+  store float %r, ptr addrspace(1) %o
+  ret void
+}

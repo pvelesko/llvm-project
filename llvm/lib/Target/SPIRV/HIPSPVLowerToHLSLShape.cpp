@@ -1019,7 +1019,7 @@ static void selectSharedOffsets(Function &F) {
     GlobalVariable *GV = nullptr;
     if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
       Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
-      if (IsShared(L) && FindVar(L, GV) && FindVar(R, GV) && GV)
+      if (IsShared(L) && FindVar(L, GV) && FindVar(R, GV))
         Compares.push_back(Cmp);
     } else if (auto *Sel = dyn_cast<SelectInst>(&I);
                Sel && IsShared(Sel) && FindVar(Sel, GV) && GV) {
