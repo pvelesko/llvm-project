@@ -1261,8 +1261,8 @@ static void addressByByteOffset(Function &F) {
     for (unsigned N = 0; N < Ptrs.size(); ++N)
       for (Use &U : Ptrs[N]->uses()) {
         auto *I = dyn_cast<Instruction>(U.getUser());
-        // Other kernels share a global.
-        if (I && I->getFunction() != &F)
+        // Other kernels share a global, by instruction or constant address.
+        if (I ? I->getFunction() != &F : isa<ConstantExpr>(U.getUser()))
           continue;
         if (auto *G = dyn_cast_or_null<GetElementPtrInst>(I)) {
           Type *Stride = G->getSourceElementType();
