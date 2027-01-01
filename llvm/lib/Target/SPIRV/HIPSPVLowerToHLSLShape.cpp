@@ -962,9 +962,9 @@ public:
 };
 } // namespace
 
-// Shared memory pointers have no OpSelect or comparison without
+// Shared memory pointers have no OpSelect, OpPhi or comparison without
 // VariablePointers, so those between offsets of one addrspace(3) variable
-// become selects and comparisons of offsets.
+// become selects, phis and comparisons of offsets.
 static void selectSharedOffsets(Function &F) {
   const DataLayout &DL = F.getDataLayout();
   Type *I64 = Type::getInt64Ty(F.getContext());
@@ -973,10 +973,16 @@ static void selectSharedOffsets(Function &F) {
            V->getType()->getPointerAddressSpace() == /*Workgroup=*/3;
   };
   // Whether V is null or an offset of the variable GV, which is set on the way.
+  SmallPtrSet<Value *, 8> Phis;
   std::function<bool(Value *, GlobalVariable *&)> FindVar =
       [&](Value *V, GlobalVariable *&GV) {
-        if (isa<ConstantPointerNull>(V))
+        if (isa<ConstantPointerNull, UndefValue>(V))
           return true;
+        // A loop's phi is checked once.
+        if (auto *Phi = dyn_cast<PHINode>(V))
+          return !Phis.insert(Phi).second ||
+                 all_of(Phi->incoming_values(),
+                        [&](Value *In) { return FindVar(In, GV); });
         if (auto *G = dyn_cast<GlobalVariable>(V)) {
           if (GV && GV != G)
             return false;
@@ -995,6 +1001,8 @@ static void selectSharedOffsets(Function &F) {
       [&](Value *V, Instruction *At) -> Value * {
     if (isa<ConstantPointerNull>(V))
       return ConstantInt::get(I64, 0);
+    if (isa<UndefValue>(V))
+      return PoisonValue::get(I64);
     if (isa<GlobalVariable>(V))
       return ConstantInt::get(I64, 1);
     if (Value *O = Offsets.lookup(V))
@@ -1002,6 +1010,14 @@ static void selectSharedOffsets(Function &F) {
     if (auto *I = dyn_cast<Instruction>(V))
       At = I;
     Value *O;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      PHINode *New =
+          IRBuilder<>(Phi).CreatePHI(I64, Phi->getNumIncomingValues());
+      Offsets[V] = New; // Before the incoming values, which may use it.
+      for (auto [In, BB] : zip(Phi->incoming_values(), Phi->blocks()))
+        New->addIncoming(Offset(In, BB->getTerminator()), BB);
+      return New;
+    }
     if (auto *Sel = dyn_cast<SelectInst>(V)) {
       Value *T = Offset(Sel->getTrueValue(), At);
       Value *E = Offset(Sel->getFalseValue(), At);
@@ -1015,16 +1031,21 @@ static void selectSharedOffsets(Function &F) {
     return O;
   };
   SmallVector<ICmpInst *, 8> Compares;
-  SmallVector<SelectInst *, 8> Selects;
+  SmallVector<Instruction *, 8> Selects;
   for (Instruction &I : instructions(F)) {
     GlobalVariable *GV = nullptr;
+    Phis.clear();
     if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
       Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
       if (IsShared(L) && FindVar(L, GV) && FindVar(R, GV))
         Compares.push_back(Cmp);
-    } else if (auto *Sel = dyn_cast<SelectInst>(&I);
-               Sel && IsShared(Sel) && FindVar(Sel, GV) && GV) {
-      Selects.push_back(Sel);
+    } else if (isa<SelectInst>(I) && IsShared(&I) && FindVar(&I, GV) && GV) {
+      Selects.push_back(&I);
+    } else if (isa<PHINode>(I) && IsShared(&I) && FindVar(&I, GV) && GV) {
+      // Only a byte array can be indexed by the offset the phi becomes.
+      auto *AT = dyn_cast<ArrayType>(GV->getValueType());
+      if (AT && AT->getElementType()->isIntegerTy(8))
+        Selects.push_back(&I);
     }
   }
   for (ICmpInst *Cmp : Compares) {
@@ -1034,12 +1055,15 @@ static void selectSharedOffsets(Function &F) {
         IRBuilder<>(Cmp).CreateICmp(Cmp->getPredicate(), L, R));
     Cmp->eraseFromParent();
   }
-  SmallVector<std::pair<SelectInst *, Value *>, 8> Pointers;
-  for (SelectInst *Sel : Selects) {
+  SmallVector<std::pair<Instruction *, Value *>, 8> Pointers;
+  for (Instruction *Sel : Selects) {
     GlobalVariable *GV = nullptr;
+    Phis.clear();
     FindVar(Sel, GV);
     Value *O = Offset(Sel, Sel);
     IRBuilder<> B(Sel);
+    if (isa<PHINode>(Sel))
+      B.SetInsertPoint(Sel->getParent(), Sel->getParent()->getFirstInsertionPt());
     Pointers.push_back({Sel, B.CreateGEP(B.getInt8Ty(), GV,
                                          B.CreateSub(O, B.getInt64(1)))});
   }
@@ -1272,6 +1296,8 @@ static void addressByByteOffset(Function &F) {
           bool Scalar = AI && !AI->getAllocatedType()->isStructTy();
           ByteStride |= (Scalar || Stride->isIntegerTy(8)) &&
                         (!AI || !G->hasAllConstantIndices());
+          // Elements of a byte array do not chain: a step from a step.
+          ByteStride |= !AI && G->getPointerOperand() != Base;
           Ptrs.push_back(G);
         } else if (I && (isa<LoadInst>(I) || isa<StoreInst>(I)) &&
                    U.getOperandNo() == pointerOperandIndex(I)) {

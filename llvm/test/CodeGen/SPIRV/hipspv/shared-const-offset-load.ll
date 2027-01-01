@@ -24,3 +24,11 @@ define spir_kernel void @step() {
   store float 0.000000e+00, ptr addrspace(3) %q, align 4
   ret void
 }
+
+; Steps that chain from one another index the array by bytes.
+define spir_kernel void @chain(i64 %i, i64 %j) {
+  %g = getelementptr [4 x i8], ptr addrspace(3) @__chip_dyn_shared, i64 %i
+  %p = getelementptr [4 x i8], ptr addrspace(3) %g, i64 %j
+  store float 0.000000e+00, ptr addrspace(3) %p, align 4
+  ret void
+}

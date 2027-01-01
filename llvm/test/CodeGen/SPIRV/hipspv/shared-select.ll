@@ -64,3 +64,40 @@ define spir_kernel void @compare_null(ptr addrspace(1) %o, i64 %a) {
   store float %r, ptr addrspace(1) %o
   ret void
 }
+
+; Offsets are followed through a loop's phi.
+; CHECK-LABEL: define spir_func void @compare_phi()
+; CHECK: icmp ult i64
+; CHECK: ret void
+define spir_kernel void @compare_phi(ptr addrspace(1) %o, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %p = phi ptr addrspace(3) [ @dyn, %entry ], [ %next, %loop ]
+  %next = getelementptr [4 x i8], ptr addrspace(3) %p, i64 1
+  %c = icmp ult ptr addrspace(3) %next, getelementptr (i8, ptr addrspace(3) @dyn, i64 64)
+  br i1 %c, label %loop, label %done
+done:
+  %r = select i1 %c, float 1.0, float 2.0
+  store float %r, ptr addrspace(1) %o
+  ret void
+}
+
+; A walking pointer of the byte array becomes a walking offset.
+; CHECK-LABEL: define spir_func void @walk_phi()
+; CHECK: phi i64
+; CHECK-NOT: phi ptr addrspace(3)
+; CHECK: ret void
+define spir_kernel void @walk_phi(ptr addrspace(1) %o, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %p = phi ptr addrspace(3) [ @dyn, %entry ], [ %next, %loop ]
+  %v = load float, ptr addrspace(3) %p
+  store float %v, ptr addrspace(1) %o
+  %next = getelementptr [4 x i8], ptr addrspace(3) %p, i64 1
+  %c = icmp ult ptr addrspace(3) %next, getelementptr (i8, ptr addrspace(3) @dyn, i64 64)
+  br i1 %c, label %loop, label %done
+done:
+  ret void
+}
