@@ -18,7 +18,9 @@
 
 #include "SPIRV.h"
 #include "SPIRVTargetMachine.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 
 namespace llvm {
@@ -63,8 +65,17 @@ public:
                                OptimizationRemarkEmitter *ORE) const override {
     BaseT::getUnrollingPreferences(L, SE, UP, ORE);
     // Keeps several stores in flight; Mesa's ANV makes each store of a rolled
-    // loop wait on the previous one.
-    if (ST->getTargetTriple().getEnvironment() == Triple::ShaderVulkan) {
+    // loop wait on the previous one. Not for a local array at a computed index:
+    // RADV then takes tens of seconds to compile the kernel.
+    auto IndexesLocalArray = [](Instruction &I) {
+      auto *G = dyn_cast<GetElementPtrInst>(&I);
+      return G && !G->hasAllConstantIndices() &&
+             isa<AllocaInst>(getUnderlyingObject(G));
+    };
+    if (ST->getTargetTriple().getEnvironment() == Triple::ShaderVulkan &&
+        none_of(L->blocks(), [&](BasicBlock *BB) {
+          return any_of(*BB, IndexesLocalArray);
+        })) {
       UP.Partial = UP.Runtime = true;
       UP.MaxCount = 8;
     }
